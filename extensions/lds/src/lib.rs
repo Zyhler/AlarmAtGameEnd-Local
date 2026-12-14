@@ -1,6 +1,7 @@
 //! Downloadable LDS integration; all LDS-specific behavior remains outside the alarm executable.
 
 mod delivery;
+mod revealed;
 
 use alarm_extension_sdk::{Control, Event, HttpRequest, Input, Output};
 use delivery::{Completion, Delivery, Destination, Eligibility, Operation, Response, Sharing};
@@ -10,6 +11,7 @@ use serde_json::{Value, json};
 const PHASE: &str = "/lol-gameflow/v1/gameflow-phase";
 const IDENTITY: &str = "/lol-summoner/v1/current-summoner";
 const SELECT: &str = "/lol-champ-select/v1/session";
+const GAME: &str = "/lol-gameflow/v1/session";
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +29,7 @@ struct State {
     account_paused: bool,
     session_counter: u64,
     session_id: String,
+    game_id: u64,
     phase: String,
     message: String,
     last_selection: Option<Value>,
@@ -227,6 +230,7 @@ pub fn handle(input: Input) -> Output {
                         format!("{}-{}-{now}", state.source_id, state.session_counter);
                     state.delivery.begin_session();
                     state.last_selection = None;
+                    state.game_id = 0;
                 } else if state.phase == "ChampSelect"
                     && !phase.is_empty()
                     && phase != "ChampSelect"
@@ -240,7 +244,51 @@ pub fn handle(input: Input) -> Output {
                     queue(&mut state, status, now);
                 }
                 state.phase = phase;
-            } else if uri == SELECT && event_type != "Delete" && data.is_object() {
+            } else if uri == GAME
+                && event_type != "Delete"
+                && matches!(
+                    state.phase.as_str(),
+                    "GameStart" | "InProgress" | "Reconnect"
+                )
+                && matches!(
+                    data["phase"].as_str(),
+                    Some("GameStart" | "InProgress" | "Reconnect")
+                )
+            {
+                let puuid = state
+                    .identity
+                    .as_ref()
+                    .and_then(|identity| identity["puuid"].as_str())
+                    .unwrap_or("");
+                if let Some((game_id, ours, theirs)) = revealed::roster(&data, puuid) {
+                    if (state.game_id != 0 && state.game_id != game_id)
+                        || state.session_id.is_empty()
+                    {
+                        state.session_counter += 1;
+                        state.session_id = format!("{}-game-{game_id}", state.source_id);
+                        state.delivery.begin_session();
+                        state.last_selection = None;
+                    }
+                    state.game_id = game_id;
+                    let mut selected = state
+                        .last_selection
+                        .clone()
+                        .unwrap_or_else(|| json!({"ourBans":[],"theirBans":[]}));
+                    selected["ourTeam"] = ours;
+                    selected["theirTeam"] = theirs;
+                    if state.last_selection.as_ref() != Some(&selected) {
+                        state.last_selection = Some(selected);
+                        queue(&mut state, "completed", now);
+                    }
+                }
+            } else if uri == SELECT
+                && event_type != "Delete"
+                && data.is_object()
+                && !matches!(
+                    state.phase.as_str(),
+                    "GameStart" | "InProgress" | "Reconnect"
+                )
+            {
                 if state.session_id.is_empty() {
                     state.session_counter += 1;
                     state.session_id =
@@ -312,6 +360,14 @@ pub fn handle(input: Input) -> Output {
                             != Some(state.confirmed_puuid.as_str());
                         if state.token.is_some() && state.phase == "ChampSelect" {
                             queue(&mut state, "live", now);
+                        } else if state.token.is_some()
+                            && matches!(
+                                state.phase.as_str(),
+                                "GameStart" | "InProgress" | "Reconnect"
+                            )
+                            && state.last_selection.is_some()
+                        {
+                            queue(&mut state, "completed", now);
                         }
                     }
                     if let Some(name) = body["teamName"].as_str() {
@@ -353,7 +409,12 @@ pub fn handle(input: Input) -> Output {
 }
 
 fn render(state: State, requests: Vec<HttpRequest>) -> Output {
-    let subscriptions = vec![PHASE.to_owned(), IDENTITY.to_owned(), SELECT.to_owned()];
+    let subscriptions = vec![
+        PHASE.to_owned(),
+        IDENTITY.to_owned(),
+        SELECT.to_owned(),
+        GAME.to_owned(),
+    ];
     let mut controls = vec![
         Control::Label {
             text: state.message.clone(),

@@ -38,13 +38,14 @@ impl Runtime {
             if !matches!(
                 uri.as_str(),
                 "/lol-gameflow/v1/gameflow-phase"
+                    | "/lol-gameflow/v1/session"
                     | "/lol-champ-select/v1/session"
                     | "/lol-summoner/v1/current-summoner"
             ) {
                 return Err("Extension requests an unsupported League capability".to_owned());
             }
         }
-        if manifest.league_endpoints.len() > 3 {
+        if manifest.league_endpoints.len() > 4 {
             return Err("Too many League capabilities".to_owned());
         }
         let bytes = STANDARD

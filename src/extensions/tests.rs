@@ -18,6 +18,31 @@ fn package(wat: &str) -> Package {
 }
 
 #[test]
+fn match_roster_capability_is_available_without_allowing_other_league_endpoints() {
+    let output = json!({"state":null,"controls":[],"subscriptions":[],"requests":[]}).to_string();
+    let escaped: String = output.bytes().map(|byte| format!("\\{byte:02x}")).collect();
+    let mut addon = package(&format!(
+        r#"(module (memory (export "memory") 1)
+      (data (i32.const 4096) "{escaped}")
+      (func (export "allocate") (param i32) (result i32) (i32.const 0))
+      (func (export "process") (param i32 i32) (result i64) (i64.const {})))"#,
+        (4096_u64 << 32) | output.len() as u64
+    ));
+    addon.manifest.league_endpoints = vec![
+        "/lol-gameflow/v1/gameflow-phase".into(),
+        "/lol-summoner/v1/current-summoner".into(),
+        "/lol-champ-select/v1/session".into(),
+        "/lol-gameflow/v1/session".into(),
+    ];
+    assert!(
+        Runtime::load(&addon).is_ok(),
+        "the four read-only draft capabilities must be usable together"
+    );
+    addon.manifest.league_endpoints = vec!["/lol-login/v1/session".into()];
+    assert!(Runtime::load(&addon).is_err());
+}
+
+#[test]
 fn untrusted_module_cannot_import_system_functions_or_run_forever() {
     let imported = package(r#"(module (import "wasi_snapshot_preview1" "fd_write" (func)))"#);
     assert!(
@@ -277,6 +302,7 @@ fn compiled_extension_pairs_and_delivers_a_final_snapshot_to_the_real_receiver()
         .expect("Cargo output")
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|message| message["target"]["name"] == "extension_harness")
         .find_map(|message| message["executable"].as_str().map(str::to_owned))
         .expect("compiled receiver test executable");
     let mut harness = Harness(
@@ -382,6 +408,14 @@ fn compiled_extension_pairs_and_delivers_a_final_snapshot_to_the_real_receiver()
         data: json!("GameStart"),
         generation: 1,
     });
+    run(Event::League {
+        uri: "/lol-gameflow/v1/session".to_owned(),
+        event_type: "Update".to_owned(),
+        generation: 1,
+        data: json!({"phase":"GameStart","gameData":{"gameId":12345,
+            "teamOne":[{"puuid":"account-a","championId":266}],
+            "teamTwo":[{"puuid":"enemy-private","championId":103}]}}),
+    });
     let result: Value = reqwest::blocking::Client::new()
         .get(format!("{server}/api/companion/v1/sources?teamId=team-a"))
         .bearer_auth("integration-viewer-token-0000000000")
@@ -390,6 +424,10 @@ fn compiled_extension_pairs_and_delivers_a_final_snapshot_to_the_real_receiver()
         .json()
         .expect("feed JSON");
     assert_eq!(result["sources"][0]["snapshot"]["status"], "completed");
+    assert_eq!(
+        result["sources"][0]["snapshot"]["theirTeam"][0]["championId"],
+        103
+    );
     assert_eq!(
         result["sources"][0]["snapshot"]["ourTeam"][0]["championId"],
         266

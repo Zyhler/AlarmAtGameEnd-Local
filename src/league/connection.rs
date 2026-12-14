@@ -18,6 +18,7 @@ use tungstenite::{Connector, Message, WebSocket};
 
 const GAMEFLOW_ENDPOINT: &str = "/lol-gameflow/v1/gameflow-phase";
 const GAMEFLOW_TOPIC: &str = "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase";
+const MATCH_ENDPOINT: &str = "/lol-gameflow/v1/session";
 // Bound connection setup and the one state request made after subscribing.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 // Allow shutdown/configuration changes without waiting for a League event.
@@ -170,7 +171,9 @@ impl LeagueConnection {
             .filter(|uri| {
                 matches!(
                     uri.as_str(),
-                    "/lol-summoner/v1/current-summoner" | "/lol-champ-select/v1/session"
+                    "/lol-summoner/v1/current-summoner"
+                        | "/lol-champ-select/v1/session"
+                        | MATCH_ENDPOINT
                 )
             })
             .cloned()
@@ -187,32 +190,41 @@ impl LeagueConnection {
             let topic = format!("OnJsonApiEvent{}", uri.replace('/', "_"));
             self.socket
                 .send(Message::text(format!(r#"[5,"{topic}"]"#)))?;
-            let response = self
-                .client
-                .get(format!(
-                    "{}://127.0.0.1:{}{uri}",
-                    self.lockfile.protocol, self.lockfile.port
-                ))
-                .basic_auth("riot", Some(&self.lockfile.password))
-                .send()?;
-            if response.status().is_success() {
-                let mut bytes = Vec::new();
-                response
-                    .take(MAX_EVENT_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() > MAX_EVENT_BYTES {
-                    return Err(LeagueError::InvalidEvent);
-                }
-                let data = serde_json::from_slice(&bytes).map_err(|_| LeagueError::InvalidEvent)?;
-                self.events.push((uri, "Update".to_owned(), data));
-            } else if response.status() == reqwest::StatusCode::NOT_FOUND {
-                self.events
-                    .push((uri, "Delete".to_owned(), serde_json::Value::Null));
-            } else {
-                return Err(LeagueError::HttpStatus(response.status()));
-            }
+            self.fetch_snapshot(&uri)?;
         }
         self.subscriptions = desired;
+        Ok(())
+    }
+
+    fn fetch_snapshot(&mut self, uri: &str) -> Result<(), LeagueError> {
+        let response = self
+            .client
+            .get(format!(
+                "{}://127.0.0.1:{}{uri}",
+                self.lockfile.protocol, self.lockfile.port
+            ))
+            .basic_auth("riot", Some(&self.lockfile.password))
+            .send()?;
+        if response.status().is_success() {
+            let mut bytes = Vec::new();
+            response
+                .take(MAX_EVENT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_EVENT_BYTES {
+                return Err(LeagueError::InvalidEvent);
+            }
+            let data = serde_json::from_slice(&bytes).map_err(|_| LeagueError::InvalidEvent)?;
+            self.events.push((
+                uri.to_owned(),
+                "Update".to_owned(),
+                extension_data(uri, data),
+            ));
+        } else if response.status() == reqwest::StatusCode::NOT_FOUND {
+            self.events
+                .push((uri.to_owned(), "Delete".to_owned(), serde_json::Value::Null));
+        } else {
+            return Err(LeagueError::HttpStatus(response.status()));
+        }
         Ok(())
     }
 
@@ -252,12 +264,22 @@ impl LeagueConnection {
                     && let Ok(event) = serde_json::from_value::<ApiEvent>(frame[2].clone())
                     && (event.uri == GAMEFLOW_ENDPOINT || self.subscriptions.contains(&event.uri))
                 {
+                    let mut refresh_match = false;
                     if event.uri == GAMEFLOW_ENDPOINT
                         && let Some(phase) = event.data.as_str()
                     {
+                        refresh_match = phase != self.phase
+                            && matches!(phase, "GameStart" | "InProgress" | "Reconnect")
+                            && self.subscriptions.contains(MATCH_ENDPOINT);
                         self.phase = phase.to_owned();
                     }
-                    self.events.push((event.uri, event.event_type, event.data));
+                    let data = extension_data(&event.uri, event.data);
+                    self.events.push((event.uri, event.event_type, data));
+                    if refresh_match {
+                        // A phase transition refreshes once; the subscription delivers later reveals.
+                        // Optional roster failure must not invalidate the alarm's phase detection.
+                        let _ = self.fetch_snapshot(MATCH_ENDPOINT);
+                    }
                 }
                 Ok(gameflow_event(&text)?
                     .map(Incoming::Status)
@@ -287,6 +309,40 @@ enum Incoming {
     Status(GameStatus),
     Idle,
     Control,
+}
+
+fn extension_data(uri: &str, data: serde_json::Value) -> serde_json::Value {
+    if uri != MATCH_ENDPOINT {
+        return data;
+    }
+    // Match sessions can contain launch credentials. Only roster fields enter an extension.
+    let rows = |key: &str, limit: usize| {
+        data["gameData"][key]
+            .as_array()
+            .filter(|rows| rows.len() <= limit)
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                let mut selected = serde_json::Map::new();
+                for key in [
+                    "puuid",
+                    "summonerId",
+                    "summonerInternalName",
+                    "championId",
+                    "assignedPosition",
+                    "selectedPosition",
+                    "position",
+                ] {
+                    if let Some(value) = row.get(key) {
+                        selected.insert(key.to_owned(), value.clone());
+                    }
+                }
+                serde_json::Value::Object(selected)
+            })
+            .collect::<Vec<_>>()
+    };
+    serde_json::json!({"phase":data["phase"],"gameData":{"gameId":data["gameData"]["gameId"],
+        "teamOne":rows("teamOne",10),"teamTwo":rows("teamTwo",10),"playerChampionSelections":rows("playerChampionSelections",20)}})
 }
 
 #[derive(Deserialize)]
@@ -332,7 +388,12 @@ fn gameflow_event(text: &str) -> Result<Option<GameStatus>, LeagueError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     use tungstenite::protocol::Role;
 
     fn connected_pair() -> (LeagueConnection, WebSocket<TcpStream>) {
@@ -363,6 +424,65 @@ mod tests {
             },
             WebSocket::from_raw_socket(peer, Role::Server, None),
         )
+    }
+
+    #[test]
+    fn match_roster_subscription_refreshes_on_game_start_and_strips_launch_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("roster HTTP server");
+        let count = Arc::new(AtomicUsize::new(0));
+        let requests = count.clone();
+        let port = listener.local_addr().unwrap().port();
+        let worker = std::thread::spawn(move || {
+            for champion in [0, 103] {
+                let (mut stream, _) = listener.accept().expect("roster request");
+                stream.set_read_timeout(Some(CONNECT_TIMEOUT)).unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    headers.push(byte[0]);
+                }
+                assert!(
+                    String::from_utf8_lossy(&headers)
+                        .starts_with("GET /lol-gameflow/v1/session HTTP/1.1")
+                );
+                let body = serde_json::json!({"phase":"InProgress","gameData":{"gameId":12345,"teamOne":[{"puuid":"own-account","championId":64}],"teamTwo":[{"puuid":"opponent","championId":champion}]},"playerCredentials":{"encryptionKey":"launch-secret"}}).to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                requests.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let (mut connection, mut peer) = connected_pair();
+        connection.lockfile.port = port;
+        connection
+            .set_subscriptions(&["/lol-gameflow/v1/session".into()])
+            .unwrap();
+        assert!(
+            peer.read()
+                .expect("roster subscription must be sent")
+                .to_text()
+                .unwrap()
+                .contains("OnJsonApiEvent_lol-gameflow_v1_session")
+        );
+        let initial = connection.drain_events(1);
+        assert_eq!(initial.len(), 1);
+        if let Event::League { data, .. } = &initial[0] {
+            assert!(!data.to_string().contains("launch-secret"));
+        } else {
+            panic!("expected a roster snapshot");
+        }
+        peer.send(Message::text(r#"[8,"OnJsonApiEvent_lol-gameflow_v1_gameflow-phase",{"uri":"/lol-gameflow/v1/gameflow-phase","eventType":"Update","data":"InProgress"}]"#)).unwrap();
+        connection.receive().unwrap();
+        let updates = connection.drain_events(1);
+        assert!(updates.iter().any(|event| matches!(event, Event::League { uri, data, .. } if uri=="/lol-gameflow/v1/session" && data["gameData"]["teamTwo"][0]["championId"]==103)));
+        for _ in 0..3 {
+            connection.receive().unwrap();
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            2,
+            "a quiet connection must not poll the roster"
+        );
+        worker.join().unwrap();
     }
 
     #[test]

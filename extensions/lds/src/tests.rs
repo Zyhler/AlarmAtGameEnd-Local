@@ -35,6 +35,168 @@ fn selection(champion: u64) -> Value {
 }
 
 #[test]
+fn hidden_enemy_picks_are_published_when_the_running_match_reveals_them() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let initial = step(&mut state, 200, league(SELECT, selection(64)));
+    let first = &initial.requests[0];
+    step(
+        &mut state,
+        300,
+        Event::Http {
+            id: first.id.clone(),
+            status: 200,
+            body: json!({"sequence":first.body["sequence"]}),
+            error: None,
+        },
+    );
+    let final_select = step(&mut state, 400, league(PHASE, json!("GameStart")));
+    let final_request = &final_select.requests[0];
+    step(
+        &mut state,
+        500,
+        Event::Http {
+            id: final_request.id.clone(),
+            status: 200,
+            body: json!({"sequence":final_request.body["sequence"]}),
+            error: None,
+        },
+    );
+    step(&mut state, 600, league(PHASE, json!("InProgress")));
+    let revealed = step(
+        &mut state,
+        700,
+        league(
+            "/lol-gameflow/v1/session",
+            json!({
+                "phase":"InProgress", "gameData":{"gameId":12345,
+                  "teamOne":[{"puuid":"enemy-private", "championId":103, "summonerName":"Hidden enemy"}],
+                  "teamTwo":[{"puuid":"account-a", "championId":64, "selectedPosition":"JUNGLE"}]},
+                "playerCredentials":{"encryptionKey":"never-share-launch-secrets"}
+            }),
+        ),
+    );
+    let update = revealed
+        .requests
+        .iter()
+        .find(|request| request.url.ends_with("/updates"))
+        .expect("the revealed champions must reach LDS");
+    assert_eq!(update.body["ourTeam"][0]["championId"], 64);
+    assert_eq!(update.body["theirTeam"][0]["championId"], 103);
+    assert_eq!(update.body["theirTeam"][0]["locked"], true);
+    assert_eq!(update.body["status"], "completed");
+    assert_eq!(update.body["sessionId"], first.body["sessionId"]);
+    assert!(
+        update.body["sequence"].as_u64().unwrap()
+            > final_request.body["sequence"].as_u64().unwrap()
+    );
+    let content = update.body.to_string();
+    assert!(!content.contains("enemy-private"));
+    assert!(!content.contains("Hidden enemy"));
+    assert!(!content.contains("never-share-launch-secrets"));
+}
+
+#[test]
+fn connecting_lds_during_a_running_game_sends_the_already_revealed_roster() {
+    let mut state = paired();
+    state["token"] = Value::Null;
+    state["sharing"] = json!(false);
+    step(&mut state, 100, league(PHASE, json!("InProgress")));
+    step(
+        &mut state,
+        200,
+        league(
+            "/lol-gameflow/v1/session",
+            json!({"phase":"InProgress","gameData":{"gameId":12345,
+        "teamOne":[{"puuid":"account-a","championId":64}],"teamTwo":[{"puuid":"enemy-private","championId":103}]}}),
+        ),
+    );
+    let pair = step(
+        &mut state,
+        300,
+        Event::Action {
+            id: "pair".into(),
+            fields: BTreeMap::from([("pairing_code".into(), "ONE-USE-CODE".into())]),
+        },
+    );
+    let response = step(
+        &mut state,
+        400,
+        Event::Http {
+            id: pair.requests[0].id.clone(),
+            status: 200,
+            body: json!({"token":"new-token","sourceId":"source-new","teamName":"Team"}),
+            error: None,
+        },
+    );
+    let update = response
+        .requests
+        .iter()
+        .find(|request| request.url.ends_with("/updates"))
+        .expect("connecting mid-game must immediately publish available picks");
+    assert_eq!(update.body["theirTeam"][0]["championId"], 103);
+    assert_eq!(update.body["status"], "completed");
+}
+
+#[test]
+fn revealed_rosters_join_separate_selections_and_ignore_unknown_teams_empty_updates_and_late_champ_select()
+ {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("Reconnect")));
+    let data = json!({"phase":"InProgress","gameData":{"gameId":56789,
+        "teamOne":[{"puuid":"account-a","summonerInternalName":"Own Internal"}],
+        "teamTwo":[{"puuid":"enemy-private","summonerInternalName":"Enemy Internal"}],
+        "playerChampionSelections":[{"summonerInternalName":"Own Internal","championId":64},{"summonerInternalName":"Enemy Internal","championId":103}]}});
+    let revealed = step(
+        &mut state,
+        200,
+        league("/lol-gameflow/v1/session", data.clone()),
+    );
+    let update = &revealed.requests[0];
+    assert_eq!(update.body["theirTeam"][0]["championId"], 103);
+    assert!(!revealed.state.to_string().contains("Enemy Internal"));
+    assert!(!revealed.state.to_string().contains("enemy-private"));
+    step(
+        &mut state,
+        300,
+        Event::Http {
+            id: update.id.clone(),
+            status: 200,
+            body: json!({"sequence":update.body["sequence"]}),
+            error: None,
+        },
+    );
+    assert!(
+        step(
+            &mut state,
+            400,
+            league("/lol-gameflow/v1/session", data.clone())
+        )
+        .requests
+        .is_empty()
+    );
+    assert!(
+        step(&mut state, 500, league(SELECT, selection(266)))
+            .requests
+            .is_empty()
+    );
+    let mut unknown = data.clone();
+    unknown["gameData"]["teamOne"][0]["puuid"] = json!("someone-else");
+    assert!(
+        step(&mut state, 600, league("/lol-gameflow/v1/session", unknown))
+            .requests
+            .is_empty()
+    );
+    let mut empty = data;
+    empty["gameData"]["teamTwo"] = json!([]);
+    assert!(
+        step(&mut state, 700, league("/lol-gameflow/v1/session", empty))
+            .requests
+            .is_empty()
+    );
+}
+
+#[test]
 fn sharing_uses_visible_champions_and_keeps_final_and_cancelled_snapshots() {
     let mut state = paired();
     step(&mut state, 100, league(PHASE, json!("ChampSelect")));

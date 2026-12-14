@@ -13,9 +13,19 @@ rtk proxy powershell -NoProfile -File tools/package-lds-extension.ps1
 
 The output is `target/packages/lds.alarm-extension`. Open **Extensions → Install extension from file**, select it, review the listed capabilities, and click **Enable**. In LDS's Live Draft page, open the live feed and generate a pairing code for the selected team. Enter the LDS website URL and code in the extension while signed into League.
 
-An extension package can be installed from the same button to update it. Metadata, interface compatibility, and guest execution are validated before replacing the installed package. Existing extension state is retained. Disable stops future extension requests and removes its additional League subscriptions. Remove deletes local extension data and attempts to revoke its remote pairing. A disconnected server cannot acknowledge revocation; the LDS website also offers **Remove my companion pairing**.
+An extension package can be installed from the same button to update it. Metadata, interface compatibility, and guest execution are validated before replacing the installed package. Existing extension state is retained. Disable stops future extension requests and removes its additional League subscriptions. Remove deletes local extension data and attempts to revoke its remote pairing. A disconnected server cannot acknowledge revocation; the LDS website also offers **Sharing settings → Stop sharing**.
 
 The package builder accepts `-OutputPath` to place the result in LDS's `public/extensions/lds.alarm-extension`. LDS's default download link uses that path; `VITE_LDS_EXTENSION_URL` can point at a separately published release. Packaging for deployment is controlled by the repository owner. No GitHub Actions, nginx, Docker, or server configuration is changed by this feature.
+
+LDS Companion 0.2.0 also listens to the running match session. Opposing champions
+hidden during blind champion select appear once the League client reveals them
+when the game starts. Update the alarm executable first, then install the new
+extension package: earlier hosts do not grant the match-session permission.
+There is no roster polling. The host refreshes once on connection and on relevant
+game-start/reconnect phase changes, then receives session updates over the existing
+WebSocket. If a roster is unavailable, the last draft snapshot is retained.
+Launch credentials are removed before the event reaches an extension; only
+normalized champion selections are published, not other players' identities.
 
 ## Interface version 1
 
