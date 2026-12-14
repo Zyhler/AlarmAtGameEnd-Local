@@ -1,6 +1,6 @@
 # Alarm at Game End
 
-Domain language for the game-aware alarm application and its Discord connection.
+Domain language for the game-aware alarm application and its optional integrations.
 
 ## Language
 
@@ -19,3 +19,6 @@ The remote application that connects Discord interactions to a desktop companion
 **Discord session**:
 The desktop companion's current Discord pairing and access state for its configured Discord bridge.
 _Avoid_: Discord account
+
+**Draft delivery**:
+A desktop companion sharing its reported champion selection with a LeagueDraftSaver team.

@@ -1,16 +1,27 @@
+//! League client discovery and game activity tracking through LCU events.
+
 use crate::alarm::GameActivity;
 use crate::game::{GameDetectionConfig, GameDetector, GameStatus};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use reqwest::blocking::Client;
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use alarm_extension_sdk::Event;
+use std::collections::VecDeque;
 use std::env;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
-const GAMEFLOW_ENDPOINT: &str = "/lol-gameflow/v1/gameflow-phase";
+mod connection;
+
+use connection::{LeagueConnection, LeagueConnector};
+
+// Retry discovery while the client is closed, and reconnect after a failed subscription.
+const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+// Cover bounded TCP/TLS/WebSocket setup, the initial HTTP request, and queued-event draining.
+const INITIAL_STATE_TIMEOUT: Duration = Duration::from_secs(10);
 const WINDOWS_RIOT_CLIENT_INSTALLS_FILE: &str =
     r"C:\ProgramData\Riot Games\RiotClientInstalls.json";
 pub const GAME_NAME: &str = "League of Legends";
@@ -53,92 +64,267 @@ pub enum LeagueError {
     HttpStatus(reqwest::StatusCode),
     #[error("could not build League authorization header")]
     InvalidAuthHeader(#[from] reqwest::header::InvalidHeaderValue),
+    #[error("unsupported League lockfile protocol")]
+    InvalidProtocol,
+    #[error("could not create League TLS connector")]
+    Tls(#[from] native_tls::Error),
+    #[error("League event connection failed")]
+    WebSocket(#[source] Box<tungstenite::Error>),
+    #[error("League event connection stopped responding")]
+    HeartbeatTimeout,
+    #[error("invalid League gameflow event")]
+    InvalidEvent,
 }
 
+impl From<tungstenite::Error> for LeagueError {
+    fn from(error: tungstenite::Error) -> Self {
+        Self::WebSocket(Box::new(error))
+    }
+}
+
+/// Tracks League activity using a background LCU gameflow subscription.
+#[derive(Debug)]
 pub struct LeagueDetector {
     lockfile_override: Option<PathBuf>,
-    client: Client,
+    status: Arc<Mutex<GameStatus>>,
+    commands: Sender<LeagueCommand>,
+    events: Arc<Mutex<VecDeque<Event>>>,
+    worker: JoinHandle<()>,
+}
+
+#[derive(Debug)]
+enum LeagueCommand {
+    Configure(Option<PathBuf>),
+    Subscribe(Vec<String>),
+}
+
+/// A read-only extension channel into the detector's existing League connection.
+#[derive(Clone, Debug)]
+pub(crate) struct LeagueEvents {
+    commands: Sender<LeagueCommand>,
+    events: Arc<Mutex<VecDeque<Event>>>,
+}
+
+impl LeagueEvents {
+    pub(crate) fn subscribe(&self, endpoints: Vec<String>) {
+        let _ = self.commands.send(LeagueCommand::Subscribe(endpoints));
+    }
+    pub(crate) fn drain(&self) -> Vec<Event> {
+        self.events
+            .lock()
+            .expect("League event lock poisoned")
+            .drain(..)
+            .collect()
+    }
 }
 
 impl LeagueDetector {
+    /// Starts client discovery and subscribes whenever a local League client is available.
+    /// Waits up to ten seconds for the first detection result so a due alarm does not
+    /// fire before an already-running game is discovered. Construct this off the UI thread.
+    ///
+    /// # Errors
+    /// Returns an error if networking or the background thread cannot be initialized.
     pub fn new(lockfile_override: Option<PathBuf>) -> Result<Self, LeagueError> {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(2))
-            .danger_accept_invalid_certs(true)
-            .build()?;
-
+        let connector = LeagueConnector::new()?;
+        let status = Arc::new(Mutex::new(connecting_status()));
+        let (commands, receiver) = mpsc::channel();
+        let (initialized, ready) = mpsc::channel();
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let worker_events = Arc::clone(&events);
+        let worker_status = Arc::clone(&status);
+        let worker_path = lockfile_override.clone();
+        let worker = thread::Builder::new()
+            .name("league-events".to_owned())
+            .spawn(move || {
+                run_subscription(
+                    worker_path,
+                    connector,
+                    receiver,
+                    worker_status,
+                    initialized,
+                    worker_events,
+                )
+            })?;
+        let _ = ready.recv_timeout(INITIAL_STATE_TIMEOUT);
         Ok(Self {
             lockfile_override,
-            client,
+            status,
+            commands,
+            events,
+            worker,
         })
     }
 
-    fn discover_lockfile(&self) -> Option<PathBuf> {
-        if let Some(path) = self
-            .lockfile_override
-            .as_ref()
-            .filter(|path| path.exists())
-            .cloned()
-        {
-            return Some(path);
+    pub(crate) fn extension_events(&self) -> LeagueEvents {
+        LeagueEvents {
+            commands: self.commands.clone(),
+            events: Arc::clone(&self.events),
         }
-
-        candidate_lockfile_paths()
-            .into_iter()
-            .find(|path| path.exists())
     }
+}
 
-    fn read_lockfile(&self) -> Result<Option<Lockfile>, LeagueError> {
-        let Some(path) = self.discover_lockfile() else {
-            return Ok(None);
-        };
-
-        let contents = fs::read_to_string(path)?;
-        parse_lockfile(&contents).map(Some)
-    }
-
-    fn request_gameflow_phase(&self, lockfile: &Lockfile) -> Result<String, LeagueError> {
-        let url = format!(
-            "{}://127.0.0.1:{}{}",
-            lockfile.protocol, lockfile.port, GAMEFLOW_ENDPOINT
-        );
-        let credentials = STANDARD.encode(format!("riot:{}", lockfile.password));
-        let auth_header = HeaderValue::from_str(&format!("Basic {credentials}"))?;
-        let response = self
-            .client
-            .get(url)
-            .header(AUTHORIZATION, auth_header)
-            .send()?;
-
-        if !response.status().is_success() {
-            return Err(LeagueError::HttpStatus(response.status()));
-        }
-
-        Ok(response.json::<String>()?)
-    }
+fn connecting_status() -> GameStatus {
+    GameStatus::unavailable(GAME_NAME, "connecting to League events")
 }
 
 impl GameDetector for LeagueDetector {
     fn status(&mut self) -> GameStatus {
-        match self.read_lockfile() {
-            Ok(Some(lockfile)) => match self.request_gameflow_phase(&lockfile) {
-                Ok(phase) => status_from_gameflow_phase(phase),
-                Err(error) => GameStatus::unavailable(GAME_NAME, error.to_string()),
-            },
-            Ok(None) => GameStatus::inactive(GAME_NAME, Some("client not running".to_owned())),
-            Err(error) => GameStatus::unavailable(GAME_NAME, error.to_string()),
+        if self.worker.is_finished() {
+            return GameStatus::unavailable(GAME_NAME, "League event listener stopped");
         }
+        self.status
+            .lock()
+            .expect("League status lock poisoned")
+            .clone()
     }
 
     fn apply_config(&mut self, config: &GameDetectionConfig) {
-        self.lockfile_override = config.league_lockfile_override.clone();
+        if self.lockfile_override != config.league_lockfile_override {
+            self.lockfile_override = config.league_lockfile_override.clone();
+            let _ = self
+                .commands
+                .send(LeagueCommand::Configure(self.lockfile_override.clone()));
+        }
     }
+}
+
+fn read_lockfile(lockfile_override: Option<&Path>) -> Result<Option<Lockfile>, LeagueError> {
+    let path = lockfile_override
+        .filter(|path| path.exists())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            candidate_lockfile_paths()
+                .into_iter()
+                .find(|path| path.exists())
+        });
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    parse_lockfile(&fs::read_to_string(path)?).map(Some)
+}
+
+fn run_subscription(
+    mut lockfile_override: Option<PathBuf>,
+    connector: LeagueConnector,
+    commands: Receiver<LeagueCommand>,
+    status: Arc<Mutex<GameStatus>>,
+    initialized: Sender<()>,
+    events: Arc<Mutex<VecDeque<Event>>>,
+) {
+    let mut connection: Option<LeagueConnection> = None;
+    let mut retry_at = Instant::now();
+    let mut initialized = Some(initialized);
+    let mut subscriptions = Vec::new();
+    let mut generation = 0;
+    loop {
+        let command = if connection.is_some() {
+            match commands.try_recv() {
+                Ok(path) => Some(path),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        } else {
+            match commands.recv_timeout(retry_at.saturating_duration_since(Instant::now())) {
+                Ok(path) => Some(path),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        };
+        if let Some(command) = command {
+            match command {
+                LeagueCommand::Configure(path) => {
+                    lockfile_override = path;
+                    connection = None;
+                    retry_at = Instant::now();
+                    push_event(&events, Event::LeagueDisconnected);
+                    *status.lock().expect("League status lock poisoned") = connecting_status();
+                }
+                LeagueCommand::Subscribe(endpoints) => {
+                    subscriptions = endpoints;
+                    if let Some(current) = &mut connection
+                        && let Err(error) = current.set_subscriptions(&subscriptions)
+                    {
+                        connection = None;
+                        push_event(&events, Event::LeagueDisconnected);
+                        *status.lock().expect("League status lock poisoned") =
+                            GameStatus::unavailable(GAME_NAME, error.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(current) = &mut connection {
+            for event in current.drain_events(generation) {
+                push_event(&events, event);
+            }
+            match current.receive() {
+                Ok(Some(updated)) => {
+                    *status.lock().expect("League status lock poisoned") = updated;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    connection = None;
+                    *status.lock().expect("League status lock poisoned") =
+                        GameStatus::unavailable(GAME_NAME, error.to_string());
+                    retry_at = Instant::now() + RECONNECT_DELAY;
+                    push_event(&events, Event::LeagueDisconnected);
+                }
+            }
+            if let Some(current) = &mut connection {
+                for event in current.drain_events(generation) {
+                    push_event(&events, event);
+                }
+            }
+            continue;
+        }
+
+        let result = read_lockfile(lockfile_override.as_deref()).and_then(|lockfile| {
+            lockfile
+                .map(|lockfile| connector.connect(&lockfile))
+                .transpose()
+        });
+        let updated = match result {
+            Ok(Some((mut connected, initial))) => {
+                generation += 1;
+                match connected.set_subscriptions(&subscriptions) {
+                    Ok(()) => {
+                        for event in connected.drain_events(generation) {
+                            push_event(&events, event);
+                        }
+                        connection = Some(connected);
+                        initial
+                    }
+                    Err(error) => GameStatus::unavailable(GAME_NAME, error.to_string()),
+                }
+            }
+            Ok(None) => GameStatus::inactive(GAME_NAME, Some("client not running".to_owned())),
+            Err(error) => GameStatus::unavailable(GAME_NAME, error.to_string()),
+        };
+        *status.lock().expect("League status lock poisoned") = updated;
+        if let Some(initialized) = initialized.take() {
+            let _ = initialized.send(());
+        }
+        retry_at = Instant::now() + RECONNECT_DELAY;
+    }
+}
+
+fn push_event(events: &Mutex<VecDeque<Event>>, event: Event) {
+    let mut events = events.lock().expect("League event lock poisoned");
+    // Keep source backpressure independent of alarm timing and bound an inactive consumer.
+    if events.len() >= 64 {
+        events.pop_front();
+    }
+    events.push_back(event);
 }
 
 pub fn parse_lockfile(contents: &str) -> Result<Lockfile, LeagueError> {
     let parts: Vec<&str> = contents.trim().split(':').collect();
     if parts.len() != 5 {
         return Err(LeagueError::InvalidLockfile);
+    }
+    if !matches!(parts[4], "https" | "http") {
+        return Err(LeagueError::InvalidProtocol);
     }
 
     Ok(Lockfile {

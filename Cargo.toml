@@ -3,6 +3,11 @@ name = "alarm_at_game_end"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["crates/extension-sdk", "extensions/lds"]
+default-members = ["."]
+resolver = "3"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
@@ -10,11 +15,13 @@ unsafe_op_in_unsafe_fn = "deny"
 undocumented_unsafe_blocks = "warn"
 
 [dependencies]
+alarm-extension-sdk = { path = "crates/extension-sdk" }
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 dirs-next = "2"
 eframe = { version = "0.36", features = ["glow"] }
 notify-rust = "4"
+native-tls = "0.2"
 rand = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 rodio = "0.22.2"
@@ -22,6 +29,11 @@ rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tungstenite = { version = "0.30", features = ["native-tls"] }
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch"] }
+
+[dev-dependencies]
+wat = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_Security_Cryptography"] }

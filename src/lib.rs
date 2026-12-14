@@ -7,6 +7,7 @@ pub mod counter_strike;
 pub mod crash;
 pub mod discord_bridge;
 mod discord_session;
+mod extensions;
 pub mod game;
 pub mod league;
 pub mod notifier;

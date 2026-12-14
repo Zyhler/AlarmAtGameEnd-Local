@@ -3,3 +3,13 @@
 /.learner_alarm
 /.alarm_at_game_end
 AI_HANDOFF.md
+
+# Private AI guidance and working notes live in the workspace AI help folder.
+/AGENTS.md
+/NEXT_SESSION.md
+/.scratch/
+/.agents/
+/.codex/
+/.claude/
+/docs/agents/
+/docs/rust-review.md

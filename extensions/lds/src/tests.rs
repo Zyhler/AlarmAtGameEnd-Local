@@ -1,0 +1,538 @@
+use super::*;
+use std::collections::BTreeMap;
+
+fn step(state: &mut Value, now: u64, event: Event) -> Output {
+    let output = handle(Input {
+        now_ms: now,
+        state: state.clone(),
+        event,
+    });
+    *state = output.state.clone();
+    output
+}
+
+fn league(uri: &str, data: Value) -> Event {
+    Event::League {
+        uri: uri.to_owned(),
+        event_type: "Update".to_owned(),
+        data,
+        generation: 1,
+    }
+}
+
+fn paired() -> Value {
+    json!({
+        "token": "test-token", "source_id": "source-a", "confirmed_puuid": "account-a",
+        "identity": {"puuid": "account-a", "gameName": "Test", "tagLine": "EUW"},
+        "sharing": true, "server_url": "http://127.0.0.1:8081", "next_heartbeat": u64::MAX
+    })
+}
+
+fn selection(champion: u64) -> Value {
+    json!({"myTeam": [{"cellId": 0, "championId": champion, "championPickIntent": 64, "assignedPosition": "jungle", "puuid": "private-other-player", "summonerName": "Hidden"}],
+        "theirTeam": [], "bans": {"myTeamBans": [1], "theirTeamBans": [2]},
+        "actions": [[{"actorCellId": 0, "type": "pick", "completed": true}]]})
+}
+
+#[test]
+fn sharing_uses_visible_champions_and_keeps_final_and_cancelled_snapshots() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let output = step(&mut state, 200, league(SELECT, selection(64)));
+    assert_eq!(output.requests.len(), 1);
+    let request = &output.requests[0];
+    assert_eq!(request.body["ourTeam"][0]["championId"], 64);
+    assert_eq!(request.body["ourTeam"][0]["locked"], true);
+    assert!(!request.body.to_string().contains("private-other-player"));
+    assert!(!request.body.to_string().contains("Hidden"));
+    step(
+        &mut state,
+        300,
+        Event::Http {
+            id: request.id.clone(),
+            status: 200,
+            body: json!({"sequence": request.body["sequence"]}),
+            error: None,
+        },
+    );
+    let completed = step(&mut state, 400, league(PHASE, json!("GameStart")));
+    assert_eq!(completed.state["latest"]["status"], "completed");
+    step(&mut state, 500, league(PHASE, json!("ChampSelect")));
+    step(&mut state, 600, league(SELECT, selection(266)));
+    let cancelled = step(&mut state, 700, league(PHASE, json!("Lobby")));
+    assert_eq!(cancelled.state["latest"]["status"], "cancelled");
+    assert_eq!(cancelled.state["latest"]["ourTeam"][0]["championId"], 266);
+}
+
+#[test]
+fn changed_account_cannot_send_until_confirmed_and_start_waits_for_current_identity() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let output = step(&mut state, 200, league(SELECT, selection(64)));
+    let id = output.requests[0].id.clone();
+    step(
+        &mut state,
+        300,
+        Event::Http {
+            id,
+            status: 200,
+            body: json!({"sequence": 1}),
+            error: None,
+        },
+    );
+    let changed = step(
+        &mut state,
+        400,
+        league(
+            IDENTITY,
+            json!({"puuid": "account-b", "gameName": "Alt", "tagLine": "EUW"}),
+        ),
+    );
+    assert!(
+        changed
+            .controls
+            .iter()
+            .any(|control| matches!(control, Control::Button { id, .. } if id == "confirm"))
+    );
+    assert!(
+        step(&mut state, 500, league(SELECT, selection(266)))
+            .requests
+            .is_empty()
+    );
+    let confirm = step(
+        &mut state,
+        600,
+        Event::Action {
+            id: "confirm".to_owned(),
+            fields: BTreeMap::new(),
+        },
+    );
+    assert!(confirm.requests[0].url.ends_with("/identity"));
+    let resume = step(
+        &mut state,
+        700,
+        Event::Http {
+            id: confirm.requests[0].id.clone(),
+            status: 200,
+            body: json!({}),
+            error: None,
+        },
+    );
+    assert!(
+        !resume
+            .controls
+            .iter()
+            .any(|control| matches!(control, Control::Button { id, .. } if id == "confirm"))
+    );
+    assert_eq!(resume.requests[0].body["identity"]["puuid"], "account-b");
+    assert!(
+        step(&mut state, 800, Event::Start).requests.is_empty(),
+        "startup must discover the currently logged-in account first"
+    );
+}
+
+#[test]
+fn new_updates_do_not_extend_the_retry_budget_and_only_the_latest_is_pending() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let mut output = step(&mut state, 200, league(SELECT, selection(64)));
+    let mut now = 200;
+    for (index, next_attempt) in [2_201, 6_202, 14_203, 30_204, 999_999]
+        .into_iter()
+        .enumerate()
+    {
+        let id = output.requests[0].id.clone();
+        step(
+            &mut state,
+            now + 1,
+            Event::Http {
+                id,
+                status: 503,
+                body: Value::Null,
+                error: None,
+            },
+        );
+        step(
+            &mut state,
+            now + 2,
+            league(SELECT, selection(101 + index as u64)),
+        );
+        now = next_attempt;
+        output = step(&mut state, now, Event::Tick);
+        if index < 4 {
+            assert_eq!(output.requests.len(), 1);
+        }
+    }
+    assert!(
+        output
+            .controls
+            .iter()
+            .any(|control| matches!(control, Control::Button { id, .. } if id == "retry"))
+    );
+    assert!(step(&mut state, 999_999, Event::Tick).requests.is_empty());
+    let resumed = step(
+        &mut state,
+        1_000_000,
+        Event::Action {
+            id: "retry".to_owned(),
+            fields: BTreeMap::new(),
+        },
+    );
+    assert_eq!(resumed.requests.len(), 1);
+    assert_eq!(resumed.requests[0].body["ourTeam"][0]["championId"], 105);
+}
+
+#[test]
+fn an_old_pairing_response_cannot_restore_an_unpaired_account() {
+    let mut state = paired();
+    state["in_flight"] = json!("pair-12");
+    step(
+        &mut state,
+        100,
+        Event::Action {
+            id: "unpair".to_owned(),
+            fields: BTreeMap::new(),
+        },
+    );
+    let output = step(
+        &mut state,
+        200,
+        Event::Http {
+            id: "pair-12".to_owned(),
+            status: 200,
+            body: json!({"token": "old-token", "sourceId": "old-source"}),
+            error: None,
+        },
+    );
+    assert!(output.state["token"].is_null());
+}
+
+#[test]
+fn changing_team_republishes_current_state_without_a_new_pairing() {
+    let mut state = paired();
+    state["team_id"] = json!("team-a");
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let output = step(&mut state, 200, league(SELECT, selection(64)));
+    step(
+        &mut state,
+        300,
+        Event::Http {
+            id: output.requests[0].id.clone(),
+            status: 200,
+            body: json!({"sequence": 1, "teamId": "team-a", "teamName": "First team"}),
+            error: None,
+        },
+    );
+    state["next_heartbeat"] = json!(400);
+    let heartbeat = step(&mut state, 400, Event::Tick);
+    let moved = step(
+        &mut state,
+        500,
+        Event::Http {
+            id: heartbeat.requests[0].id.clone(),
+            status: 200,
+            body: json!({"sequence": 1, "teamId": "team-b", "teamName": "Second team"}),
+            error: None,
+        },
+    );
+    assert!(
+        moved.controls.iter().any(
+            |control| matches!(control, Control::Label { text } if text == "Team: Second team")
+        )
+    );
+    assert_eq!(moved.requests[0].token.as_deref(), Some("test-token"));
+    assert!(
+        moved.requests[0].body["sequence"]
+            .as_u64()
+            .expect("new sequence")
+            > 1
+    );
+    assert_eq!(moved.requests[0].body["ourTeam"][0]["championId"], 64);
+}
+
+#[test]
+fn reconnect_after_missing_game_start_delivers_a_completed_snapshot() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let selected = step(&mut state, 200, league(SELECT, selection(64)));
+    step(
+        &mut state,
+        300,
+        Event::Http {
+            id: selected.requests[0].id.clone(),
+            status: 200,
+            body: json!({"sequence": 1}),
+            error: None,
+        },
+    );
+    step(&mut state, 400, Event::Start);
+    assert!(
+        step(&mut state, 500, league(PHASE, json!("InProgress")))
+            .requests
+            .is_empty()
+    );
+    let identified = step(
+        &mut state,
+        600,
+        league(
+            IDENTITY,
+            json!({"puuid": "account-a", "gameName": "Test", "tagLine": "EUW"}),
+        ),
+    );
+    assert_eq!(identified.requests[0].body["status"], "completed");
+    assert_eq!(identified.requests[0].body["ourTeam"][0]["championId"], 64);
+}
+
+#[test]
+fn account_changes_during_confirmation_require_another_confirmation() {
+    let mut state = paired();
+    step(
+        &mut state,
+        100,
+        league(
+            IDENTITY,
+            json!({"puuid": "account-b", "gameName": "Alt", "tagLine": "EUW"}),
+        ),
+    );
+    let confirm = step(
+        &mut state,
+        200,
+        Event::Action {
+            id: "confirm".to_owned(),
+            fields: BTreeMap::new(),
+        },
+    );
+    step(
+        &mut state,
+        300,
+        league(
+            IDENTITY,
+            json!({"puuid": "account-c", "gameName": "Other", "tagLine": "EUW"}),
+        ),
+    );
+    let output = step(
+        &mut state,
+        400,
+        Event::Http {
+            id: confirm.requests[0].id.clone(),
+            status: 200,
+            body: json!({}),
+            error: None,
+        },
+    );
+    assert_eq!(output.state["confirmed_puuid"], "account-b");
+    assert_eq!(output.state["account_paused"], true);
+    assert!(output.requests.is_empty());
+}
+
+#[test]
+fn unpairing_during_an_upload_does_not_exceed_the_hosts_request_limit() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let upload = step(&mut state, 200, league(SELECT, selection(64)));
+    assert_eq!(upload.requests.len(), 1);
+    let unpaired = step(
+        &mut state,
+        300,
+        Event::Action {
+            id: "unpair".to_owned(),
+            fields: BTreeMap::new(),
+        },
+    );
+    assert!(unpaired.requests.is_empty());
+    assert!(unpaired.state["token"].is_null());
+}
+
+#[test]
+fn acknowledging_an_older_snapshot_sends_the_newest_and_ignores_late_replies() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let first = step(&mut state, 200, league(SELECT, selection(64)));
+    assert!(
+        step(&mut state, 250, league(SELECT, selection(266)))
+            .requests
+            .is_empty()
+    );
+    let reply = Event::Http {
+        id: first.requests[0].id.clone(),
+        status: 200,
+        body: json!({"sequence": first.requests[0].body["sequence"]}),
+        error: None,
+    };
+    let next = step(&mut state, 300, reply.clone());
+    assert_eq!(next.requests.len(), 1);
+    assert_eq!(next.requests[0].body["ourTeam"][0]["championId"], 266);
+    assert!(
+        next.requests[0].body["sequence"].as_u64() > first.requests[0].body["sequence"].as_u64()
+    );
+    let before = state.clone();
+    let ignored = step(&mut state, 1_000_000, reply);
+    assert!(ignored.requests.is_empty());
+    assert_eq!(
+        ignored.state, before,
+        "a stale response cannot advance retry timers or clear the current request"
+    );
+}
+
+#[test]
+fn sixty_second_delivery_window_requires_manual_retry_before_sending_again() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let first = step(&mut state, 200, league(SELECT, selection(64)));
+    step(
+        &mut state,
+        201,
+        Event::Http {
+            id: first.requests[0].id.clone(),
+            status: 503,
+            body: Value::Null,
+            error: None,
+        },
+    );
+    let expired = step(&mut state, 60_200, Event::Tick);
+    assert!(expired.requests.is_empty());
+    assert!(
+        expired
+            .controls
+            .iter()
+            .any(|control| matches!(control, Control::Button { id, .. } if id == "retry"))
+    );
+    assert!(
+        step(&mut state, 60_300, league(SELECT, selection(266)))
+            .requests
+            .is_empty()
+    );
+    let retry = step(
+        &mut state,
+        60_400,
+        Event::Action {
+            id: "retry".to_owned(),
+            fields: BTreeMap::new(),
+        },
+    );
+    assert_eq!(retry.requests.len(), 1);
+    assert_eq!(retry.requests[0].body["ourTeam"][0]["championId"], 266);
+}
+
+#[test]
+fn stale_sequence_repair_keeps_backoff_and_sends_the_newest_snapshot() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let first = step(&mut state, 200, league(SELECT, selection(64)));
+    let rebased = step(
+        &mut state,
+        300,
+        Event::Http {
+            id: first.requests[0].id.clone(),
+            status: 409,
+            body: json!({"code": "stale_sequence", "sequence": 100}),
+            error: None,
+        },
+    );
+    assert!(rebased.requests.is_empty());
+    assert!(
+        step(&mut state, 400, league(SELECT, selection(266)))
+            .requests
+            .is_empty()
+    );
+    assert!(step(&mut state, 2299, Event::Tick).requests.is_empty());
+    let retry = step(&mut state, 2300, Event::Tick);
+    assert_eq!(retry.requests.len(), 1);
+    assert_eq!(retry.requests[0].body["sequence"], 102);
+    assert_eq!(retry.requests[0].body["ourTeam"][0]["championId"], 266);
+}
+
+#[test]
+fn restarting_from_flat_saved_state_retains_pairing_sequence_and_pending_content() {
+    let mut state = paired();
+    state["sequence"] = json!(40);
+    state["request_counter"] = json!(90);
+    state["phase"] = json!("ChampSelect");
+    state["session_id"] = json!("existing-session");
+    let snapshot = json!({"sessionId": "existing-session", "sequence": 40, "status": "live",
+        "identity": state["identity"], "ourTeam": [], "theirTeam": [], "ourBans": [1], "theirBans": []});
+    state["latest"] = snapshot.clone();
+    state["pending"] = snapshot;
+    state["in_flight"] = json!("update-90");
+    assert!(step(&mut state, 100, Event::Start).requests.is_empty());
+    let resumed = step(
+        &mut state,
+        200,
+        league(
+            IDENTITY,
+            json!({"puuid": "account-a", "gameName": "Test", "tagLine": "EUW"}),
+        ),
+    );
+    assert_eq!(resumed.requests.len(), 1);
+    assert_eq!(resumed.requests[0].token.as_deref(), Some("test-token"));
+    assert_eq!(resumed.requests[0].id, "update-91");
+    assert_eq!(resumed.requests[0].body["sequence"], 40);
+    assert_eq!(resumed.requests[0].body["ourBans"], json!([1]));
+    assert!(
+        resumed.state.get("delivery").is_none(),
+        "the persisted state keeps its existing flat format"
+    );
+}
+
+#[test]
+fn pairing_locks_its_server_until_the_result_arrives() {
+    let mut state = Value::Null;
+    step(&mut state, 100, Event::Start);
+    step(
+        &mut state,
+        200,
+        league(
+            IDENTITY,
+            json!({"puuid": "account-a", "gameName": "Test", "tagLine": "EUW"}),
+        ),
+    );
+    let pairing = step(
+        &mut state,
+        300,
+        Event::Action {
+            id: "pair".to_owned(),
+            fields: BTreeMap::from([
+                (
+                    "server_url".to_owned(),
+                    "https://first.example.test".to_owned(),
+                ),
+                ("pairing_code".to_owned(), "ABCD-1234-EFAB-5678".to_owned()),
+            ]),
+        },
+    );
+    assert!(pairing.controls.iter().any(|control| matches!(control, Control::Input { id, read_only: true, .. } if id == "server_url")));
+    let changed = step(
+        &mut state,
+        400,
+        Event::Action {
+            id: "server_url".to_owned(),
+            fields: BTreeMap::from([(
+                "server_url".to_owned(),
+                "https://second.example.test".to_owned(),
+            )]),
+        },
+    );
+    assert!(changed.requests.is_empty());
+    assert!(changed.controls.iter().any(|control| matches!(control, Control::Input { id, value, .. } if id == "server_url" && value == "https://first.example.test")));
+    let paired = step(
+        &mut state,
+        500,
+        Event::Http {
+            id: pairing.requests[0].id.clone(),
+            status: 200,
+            body: json!({"token": "first-server-token", "sourceId": "source-a", "teamName": "Team"}),
+            error: None,
+        },
+    );
+    assert!(paired.requests.is_empty());
+    let heartbeat = step(&mut state, 15_500, Event::Tick);
+    assert!(
+        heartbeat.requests[0]
+            .url
+            .starts_with("https://first.example.test/")
+    );
+    assert_eq!(
+        heartbeat.requests[0].token.as_deref(),
+        Some("first-server-token")
+    );
+}

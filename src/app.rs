@@ -53,6 +53,7 @@ pub struct AlarmApp {
     current_page: AppPage,
     accent_color: egui::Color32,
     discord: DiscordSession,
+    extensions: crate::extensions::Extensions,
     new_allowed_requester_id: String,
 }
 
@@ -61,6 +62,7 @@ enum AppPage {
     Alarm,
     Games,
     Discord,
+    Extensions,
     Log,
     Settings,
 }
@@ -185,6 +187,12 @@ impl AlarmApp {
         );
 
         let discord = DiscordSession::new(std::mem::take(&mut state.discord_bridge));
+        let extensions = crate::extensions::Extensions::new(
+            state_path
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join("extensions"),
+        );
         let mut app = Self {
             state,
             state_path,
@@ -199,6 +207,7 @@ impl AlarmApp {
             current_page: AppPage::Alarm,
             accent_color,
             discord,
+            extensions,
             new_allowed_requester_id: String::new(),
         };
 
@@ -227,11 +236,16 @@ impl AlarmApp {
     }
 
     fn drain_monitor_events(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(endpoints) = self.extensions.take_subscriptions() {
+            self.monitor
+                .send(MonitorCommand::SetLeagueSubscriptions(endpoints));
+        }
         let events = self.monitor.drain_events();
         let had_events = !events.is_empty();
 
         for event in events {
             match event {
+                MonitorEvent::League(event) => self.extensions.league(event),
                 MonitorEvent::Snapshot(snapshot) => {
                     if self.alarms.apply_snapshot(snapshot) {
                         self.persist_current_state();
@@ -675,6 +689,7 @@ impl AlarmApp {
             ui.selectable_value(&mut self.current_page, AppPage::Alarm, "Alarm");
             ui.selectable_value(&mut self.current_page, AppPage::Games, "Games");
             ui.selectable_value(&mut self.current_page, AppPage::Discord, discord_label);
+            ui.selectable_value(&mut self.current_page, AppPage::Extensions, "Extensions");
             ui.selectable_value(&mut self.current_page, AppPage::Log, "Log");
             ui.selectable_value(&mut self.current_page, AppPage::Settings, "Settings");
         });
@@ -1336,6 +1351,7 @@ impl AlarmApp {
                 AppPage::Alarm => self.draw_alarm_panel(ui),
                 AppPage::Games => self.draw_games_panel(ui),
                 AppPage::Discord => self.draw_discord_bridge_settings(ui),
+                AppPage::Extensions => self.extensions.ui(ui),
                 AppPage::Log => self.draw_log_panel(ui),
                 AppPage::Settings => self.draw_settings_panel(ui),
             }

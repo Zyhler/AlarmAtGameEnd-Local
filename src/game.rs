@@ -82,15 +82,21 @@ pub trait GameDetector: Send {
 
 pub struct GameMonitor {
     detectors: Vec<Box<dyn GameDetector>>,
+    league_events: Option<crate::league::LeagueEvents>,
 }
 
 impl GameMonitor {
     pub fn new(detectors: Vec<Box<dyn GameDetector>>) -> Self {
-        Self { detectors }
+        Self {
+            detectors,
+            league_events: None,
+        }
     }
 
     pub fn default_with_config(config: GameDetectionConfig) -> Self {
+        let mut league_events = None;
         let league_detector = LeagueDetector::new(config.league_lockfile_override.clone())
+            .inspect(|detector| league_events = Some(detector.extension_events()))
             .map(|detector| Box::new(detector) as Box<dyn GameDetector>)
             .unwrap_or_else(|error| {
                 Box::new(StaticUnavailableDetector {
@@ -103,7 +109,23 @@ impl GameMonitor {
             config.counter_strike_2_gsi_port,
         )) as Box<dyn GameDetector>;
 
-        Self::new(vec![league_detector, counter_strike_2_detector])
+        Self {
+            detectors: vec![league_detector, counter_strike_2_detector],
+            league_events,
+        }
+    }
+
+    pub(crate) fn set_league_subscriptions(&self, endpoints: Vec<String>) {
+        if let Some(events) = &self.league_events {
+            events.subscribe(endpoints);
+        }
+    }
+
+    pub(crate) fn drain_league_events(&self) -> Vec<alarm_extension_sdk::Event> {
+        self.league_events
+            .as_ref()
+            .map(|events| events.drain())
+            .unwrap_or_default()
     }
 
     pub fn apply_config(&mut self, config: &GameDetectionConfig) {

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub enum MonitorCommand {
+    SetLeagueSubscriptions(Vec<String>),
     Schedule {
         id: AlarmId,
         alarm: Alarm,
@@ -31,6 +32,7 @@ pub enum MonitorCommand {
 
 #[derive(Debug)]
 pub enum MonitorEvent {
+    League(alarm_extension_sdk::Event),
     Snapshot(MonitorSnapshot),
     AlarmFired {
         id: AlarmId,
@@ -160,6 +162,9 @@ fn run_monitor_loop(
     loop {
         while let Ok(command) = commands.try_recv() {
             match command {
+                MonitorCommand::SetLeagueSubscriptions(endpoints) => {
+                    game_monitor.set_league_subscriptions(endpoints)
+                }
                 MonitorCommand::Schedule {
                     id,
                     alarm,
@@ -209,6 +214,9 @@ fn run_monitor_loop(
 
         let now = Local::now();
         let game_status = game_monitor.status();
+        for event in game_monitor.drain_league_events() {
+            let _ = events.send(MonitorEvent::League(event));
+        }
 
         for event in engine.tick(now, game_status.activity()) {
             if let Err(error) = notifier.alarm(&event.label) {
