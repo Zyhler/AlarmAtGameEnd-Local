@@ -4,6 +4,9 @@ use std::collections::BTreeSet;
 use wasmi::{Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+// A changing 5v5 draft with LCU summoner metadata and queued state uses ~10.5M fuel.
+// Leave headroom for normal payload variations while still stopping runaway guests.
+const FUEL_PER_CALL: u64 = 25_000_000;
 
 pub(super) struct Runtime {
     engine: Engine,
@@ -85,7 +88,7 @@ impl Runtime {
         let mut store = Store::new(&self.engine, limits);
         store.limiter(|limits| limits);
         store
-            .set_fuel(10_000_000)
+            .set_fuel(FUEL_PER_CALL)
             .map_err(|error| error.to_string())?;
         let linker = Linker::<StoreLimits>::new(&self.engine);
         let instance = linker

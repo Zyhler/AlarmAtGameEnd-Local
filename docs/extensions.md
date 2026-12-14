@@ -45,7 +45,7 @@ Inside the LDS extension, the private draft-delivery module owns request correla
 
 ## Limits and credentials
 
-- WebAssembly system imports are rejected. Guest memory is limited to 32 MiB, invocations have a fuel budget, and UI/input/output sizes are bounded. The portable interpreter dispatch is deliberate: it avoids native stack growth in debug builds.
+- WebAssembly system imports are rejected. Guest memory is limited to 32 MiB, each invocation gets a fresh 25-million-unit fuel budget, and UI/input/output sizes are bounded. Fuel measures interpreter work, not elapsed session time. The portable interpreter dispatch is deliberate: it avoids native stack growth in debug builds.
 - Extension execution and HTTP run away from the UI and alarm worker. No extension receives the League lockfile password. Additional League requests are read-only and restricted to declared supported endpoints.
 - Outbound HTTP uses normal certificate validation, disables redirects/proxies, and is restricted to the configured server origin. Plain HTTP is accepted only for loopback development servers. The permissive TLS client used for local LCU certificates is separate.
 - Saved extension state, including companion credentials, is encrypted with Windows DPAPI for the current Windows user. Failure to load or save that state stops the extension and preserves existing files. Persistent extension credentials currently require Windows; the alarm application's other functionality remains independent.
@@ -59,7 +59,15 @@ rtk cargo test --workspace
 rtk cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-After building the Wasm package, with the sibling `LDS-Companion-Server` Rust checkout available, run the explicitly enabled integration check. It builds and starts a loopback-only receiver test harness; no Node process is required:
+After building the Wasm package, check that changing full champion-select payloads and queued snapshots fit the host's execution budget:
+
+```powershell
+rtk cargo test --lib compiled_extension_handles_changing_drafts_while_delivery_is_pending -- --ignored
+```
+
+This loads the real compiled module, queues repeated hovers during an outstanding update, and checks delivery of the newest hover. It needs no running League client or receiver.
+
+With the sibling `LDS-Companion-Server` Rust checkout available, also run the explicitly enabled integration check. It builds and starts a loopback-only receiver test harness; no Node process is required:
 
 ```powershell
 rtk cargo test --lib compiled_extension_pairs_and_delivers_a_final_snapshot_to_the_real_receiver -- --ignored

@@ -3,6 +3,123 @@ use alarm_extension_sdk::{API_VERSION, Manifest};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 
+#[test]
+#[ignore = "build LDS Wasm first with tools/package-lds-extension.ps1"]
+fn compiled_extension_handles_changing_drafts_while_delivery_is_pending() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let package = Package {
+        manifest: serde_json::from_slice(
+            &fs::read(root.join("extensions/lds/manifest.json")).expect("extension manifest"),
+        )
+        .expect("manifest JSON"),
+        wasm_base64: STANDARD.encode(
+            fs::read(root.join("target/wasm32-unknown-unknown/release/lds_alarm_extension.wasm"))
+                .expect("build LDS Wasm first"),
+        ),
+    };
+    let runtime = Runtime::load(&package).expect("load real downloadable extension");
+    let mut state = json!({
+        "token":"test-token", "source_id":"source-a", "confirmed_puuid":"account-a",
+        "identity":{"puuid":"account-a","gameName":"Test","tagLine":"EUW"},
+        "sharing":true, "server_url":"https://example.test", "next_heartbeat":u64::MAX
+    });
+    let mut run = |stage: &str, event: Event| {
+        let output = runtime
+            .call(&Input {
+                now_ms: 10_000,
+                state: state.clone(),
+                event,
+            })
+            .unwrap_or_else(|error| panic!("{stage}: {error}"));
+        state = output.state.clone();
+        output
+    };
+    run(
+        "enter champion select",
+        Event::League {
+            uri: "/lol-gameflow/v1/gameflow-phase".into(),
+            event_type: "Update".into(),
+            generation: 1,
+            data: json!("ChampSelect"),
+        },
+    );
+    let players: Vec<Value> = (0..10).map(|cell| json!({
+        "cellId":cell, "championId":(if cell == 0 {0} else {[266,64,103,222,412][cell % 5]}),
+        "championPickIntent":0, "assignedPosition":(["top","jungle","middle","bottom","utility"][cell % 5]),
+        "puuid":format!("test-player-{cell}"), "summonerId":1000+cell,
+        "team":if cell < 5 {1} else {2}, "spell1Id":4, "spell2Id":14,
+        "nameVisibilityType":"VISIBLE", "selectedSkinId":0, "wardSkinId":-1,
+        "summonerInfo":{
+            "accountId":1000+cell, "displayName":format!("Player {cell}"),
+            "gameName":format!("Player {cell}"), "internalName":format!("player{cell}"),
+            "nameChangeFlag":false, "percentCompleteForNextLevel":70,
+            "privacy":"PUBLIC", "profileIconId":18, "puuid":format!("test-player-{cell}"),
+            "rerollPoints":{"currentPoints":0,"maxRolls":2,"numberOfRolls":0,
+                "pointsCostToRoll":250,"pointsToReroll":250},
+            "summonerId":1000+cell, "summonerLevel":30, "tagLine":"TEST",
+            "unnamed":false, "xpSinceLastLevel":1954, "xpUntilNextLevel":2784
+        }
+    })).collect();
+    let actions: Vec<Value> = (0..20)
+        .map(|id| {
+            json!([{
+                "id":id, "actorCellId":id % 10, "type":if id < 10 {"ban"} else {"pick"},
+                "championId":1, "completed":id != 10, "isInProgress":id == 10
+            }])
+        })
+        .collect();
+    let selection = json!({
+        "myTeam":&players[..5], "theirTeam":&players[5..], "actions":actions,
+        "bans":{"myTeamBans":[1,2,3,4,5],"theirTeamBans":[6,7,8,9,10]},
+        "timer":{"phase":"BAN_PICK","adjustedTimeLeftInPhase":5000}
+    });
+    let draft = run(
+        "full champion select",
+        Event::League {
+            uri: "/lol-champ-select/v1/session".into(),
+            event_type: "Update".into(),
+            generation: 1,
+            data: selection.clone(),
+        },
+    );
+    assert_eq!(draft.requests.len(), 1, "send a full draft to LDS");
+    assert_eq!(
+        draft.requests[0].body["ourTeam"].as_array().unwrap().len(),
+        5
+    );
+    assert_eq!(draft.requests[0].body["theirTeam"][4]["championId"], 412);
+    for hover in 90..110 {
+        let mut changed = selection.clone();
+        changed["myTeam"][0]["championPickIntent"] = json!(hover);
+        let queued = run(
+            "hover changes while the previous update is in flight",
+            Event::League {
+                uri: "/lol-champ-select/v1/session".into(),
+                event_type: "Update".into(),
+                generation: 1,
+                data: changed,
+            },
+        );
+        assert!(
+            queued.requests.is_empty(),
+            "only one update may be in flight"
+        );
+    }
+    run("tick with the newest draft queued", Event::Tick);
+    let delivery = run(
+        "deliver the newest hover after acknowledgement",
+        Event::Http {
+            id: draft.requests[0].id.clone(),
+            status: 200,
+            error: None,
+            body: json!({"sequence":draft.requests[0].body["sequence"]}),
+        },
+    );
+    assert_eq!(delivery.requests.len(), 1);
+    assert_eq!(delivery.requests[0].body["ourTeam"][0]["hoverId"], 109);
+    assert_eq!(delivery.requests[0].body["theirTeam"][4]["championId"], 412);
+}
+
 fn package(wat: &str) -> Package {
     Package {
         manifest: Manifest {
@@ -57,7 +174,10 @@ fn untrusted_module_cannot_import_system_functions_or_run_forever() {
       (func (export "process") (param i32 i32) (result i64) (loop $forever (br $forever)) (i64.const 0)))"#,
     );
     assert!(
-        Runtime::load(&looping).is_err(),
+        Runtime::load(&looping)
+            .err()
+            .expect("non-returning extension must be stopped")
+            .contains("fuel"),
         "fuel limits must stop a non-returning addon"
     );
     let oversized_table = package(
