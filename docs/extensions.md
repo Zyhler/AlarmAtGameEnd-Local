@@ -25,7 +25,15 @@ There is no roster polling. The host refreshes once on connection and on relevan
 game-start/reconnect phase changes, then receives session updates over the existing
 WebSocket. If a roster is unavailable, the last draft snapshot is retained.
 Launch credentials are removed before the event reaches an extension; only
-normalized champion selections are published, not other players' identities.
+normalized champion selections and optional allied account fields are published.
+
+LDS Companion 0.3.0 includes allied PUUIDs and visible full Riot IDs so LDS can
+match live selections to its player cards. Hidden or incomplete names are omitted.
+Names learned during champion select remain attached to the same allied account
+when the match roster omits them. Enemy identities and unrelated profile data are
+excluded. Update the companion server and website, then install the new extension
+file over the existing installation; pairing is retained. The updated alarm host
+also passes through visible Riot IDs when connecting during a running match.
 
 ## Interface version 1
 
@@ -49,7 +57,7 @@ Inside the LDS extension, the private draft-delivery module owns request correla
 - Extension execution and HTTP run away from the UI and alarm worker. No extension receives the League lockfile password. Additional League requests are read-only and restricted to declared supported endpoints.
 - Outbound HTTP uses normal certificate validation, disables redirects/proxies, and is restricted to the configured server origin. Plain HTTP is accepted only for loopback development servers. The permissive TLS client used for local LCU certificates is separate.
 - Saved extension state, including companion credentials, is encrypted with Windows DPAPI for the current Windows user. Failure to load or save that state stops the extension and preserves existing files. Persistent extension credentials currently require Windows; the alarm application's other functionality remains independent.
-- LDS sends only visible champion IDs, hover/locked state, positions when available, bans, and the source account identity. It excludes other players' names, PUUIDs, chat, and lockfile credentials. Source reports are not proof of game authenticity.
+- LDS sends visible champion IDs, hover/locked state, positions when available, bans, the source account identity, and optional allied PUUIDs/full Riot IDs for card matching. It excludes enemy identities, unrelated profile data, chat, and lockfile credentials. Source reports are not proof of game authenticity.
 - Sending stops after five attempts or a 60-second retry window. New hovers replace pending data without resetting the budget. A changed Riot account pauses publication until confirmed. The last completed/cancelled snapshot remains until a newer session replaces it.
 
 ## Verification

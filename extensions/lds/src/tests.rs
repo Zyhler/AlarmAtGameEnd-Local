@@ -35,6 +35,103 @@ fn selection(champion: u64) -> Value {
 }
 
 #[test]
+fn hidden_missing_and_oversized_names_do_not_prevent_sharing_visible_picks() {
+    for player in [
+        json!({"puuid":"ally-account","nameVisibilityType":"HIDDEN","summonerInfo":{"gameName":"Hidden label","tagLine":"EUW"}}),
+        json!({"puuid":"ally-account","gameName":"Name without tag"}),
+        json!({"puuid":"ally-account","gameName":"x".repeat(101),"tagLine":"EUW"}),
+    ] {
+        let mut state = paired();
+        step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+        let mut data = selection(64);
+        for (key, value) in player.as_object().unwrap() {
+            data["myTeam"][0][key] = value.clone();
+        }
+        let output = step(&mut state, 200, league(SELECT, data));
+        assert_eq!(
+            output.requests[0].body["ourTeam"][0]["identity"],
+            json!({"puuid":"ally-account"})
+        );
+        assert_eq!(output.requests[0].body["ourTeam"][0]["championId"], 64);
+    }
+}
+
+#[test]
+fn allied_riot_identities_accompany_picks_without_forwarding_enemy_accounts_or_profile_metadata() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let mut data = selection(64);
+    data["myTeam"][0]["puuid"] = json!("ally-account");
+    data["myTeam"][0]["summonerInfo"] = json!({
+        "gameName":" Teammate ","tagLine":" EUW ","profileIconId":123,
+        "chat":"never-share-chat"
+    });
+    data["theirTeam"] = json!([{"cellId":5,"championId":103,"puuid":"enemy-account",
+        "summonerInfo":{"gameName":"Enemy","tagLine":"TEST"}}]);
+    let output = step(&mut state, 200, league(SELECT, data));
+    let snapshot = &output.requests[0].body;
+    assert_eq!(
+        snapshot["ourTeam"][0]["identity"],
+        json!({"puuid":"ally-account","gameName":"Teammate","tagLine":"EUW"})
+    );
+    assert!(snapshot["theirTeam"][0].get("identity").is_none());
+    let stored = output.state.to_string();
+    assert!(!stored.contains("enemy-account"));
+    assert!(!stored.contains("profileIconId"));
+    assert!(!stored.contains("never-share-chat"));
+}
+
+#[test]
+fn allied_identities_remain_matchable_when_the_running_roster_omits_visible_names() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let mut data = selection(64);
+    data["myTeam"][0]["puuid"] = json!("account-a");
+    data["myTeam"][0]["summonerInfo"] = json!({"gameName":"Test","tagLine":"EUW"});
+    let initial = step(&mut state, 200, league(SELECT, data));
+    step(
+        &mut state,
+        300,
+        Event::Http {
+            id: initial.requests[0].id.clone(),
+            status: 200,
+            body: json!({"sequence":initial.requests[0].body["sequence"]}),
+            error: None,
+        },
+    );
+    let completed = step(&mut state, 400, league(PHASE, json!("GameStart")));
+    step(
+        &mut state,
+        500,
+        Event::Http {
+            id: completed.requests[0].id.clone(),
+            status: 200,
+            body: json!({"sequence":completed.requests[0].body["sequence"]}),
+            error: None,
+        },
+    );
+    let revealed = step(
+        &mut state,
+        600,
+        league(
+            GAME,
+            json!({"phase":"InProgress","gameData":{
+        "gameId":123,"teamOne":[{"puuid":"account-a","championId":64}],
+        "teamTwo":[{"puuid":"enemy-private","championId":103}]}}),
+        ),
+    );
+    assert_eq!(
+        revealed.requests[0].body["ourTeam"][0]["identity"],
+        json!({"puuid":"account-a","gameName":"Test","tagLine":"EUW"})
+    );
+    assert!(
+        revealed.requests[0].body["theirTeam"][0]
+            .get("identity")
+            .is_none()
+    );
+}
+
+#[test]
 fn hidden_enemy_picks_are_published_when_the_running_match_reveals_them() {
     let mut state = paired();
     step(&mut state, 100, league(PHASE, json!("ChampSelect")));
@@ -205,7 +302,10 @@ fn sharing_uses_visible_champions_and_keeps_final_and_cancelled_snapshots() {
     let request = &output.requests[0];
     assert_eq!(request.body["ourTeam"][0]["championId"], 64);
     assert_eq!(request.body["ourTeam"][0]["locked"], true);
-    assert!(!request.body.to_string().contains("private-other-player"));
+    assert_eq!(
+        request.body["ourTeam"][0]["identity"]["puuid"],
+        "private-other-player"
+    );
     assert!(!request.body.to_string().contains("Hidden"));
     step(
         &mut state,

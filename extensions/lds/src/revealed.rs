@@ -28,11 +28,13 @@ fn position(player: &Value) -> &'static str {
     }
 }
 
-fn picks(players: &[Value], choices: &[Value], offset: usize) -> Option<Vec<Value>> {
+fn picks(players: &[Value], choices: &[Value], offset: usize, allied: bool) -> Option<Vec<Value>> {
     players.iter().enumerate().map(|(index, player)| {
         let valid_champion = |value: &Value| value["championId"].as_u64().filter(|id| (1..=100_000).contains(id));
         let champion = valid_champion(player).or_else(|| choices.iter().find(|choice| same_player(player, choice)).and_then(valid_champion))?;
-        Some(json!({"cellId":index + offset,"championId":champion,"hoverId":0,"locked":true,"position":position(player)}))
+        let mut pick = json!({"cellId":index + offset,"championId":champion,"hoverId":0,"locked":true,"position":position(player)});
+        if allied { super::player_identity::attach(&mut pick, player); }
+        Some(pick)
     }).collect()
 }
 
@@ -64,7 +66,7 @@ pub(super) fn roster(data: &Value, puuid: &str) -> Option<(u64, Value, Value)> {
     }
     Some((
         game_id,
-        json!(picks(ours, choices, 0)?),
-        json!(picks(theirs, choices, ours.len())?),
+        json!(picks(ours, choices, 0, true)?),
+        json!(picks(theirs, choices, ours.len(), false)?),
     ))
 }

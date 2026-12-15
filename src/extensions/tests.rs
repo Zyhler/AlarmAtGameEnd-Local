@@ -519,7 +519,7 @@ fn compiled_extension_pairs_and_delivers_a_final_snapshot_to_the_real_receiver()
         uri: "/lol-champ-select/v1/session".to_owned(),
         event_type: "Update".to_owned(),
         generation: 1,
-        data: json!({"myTeam": [{"cellId": 0, "championId": 266, "championPickIntent": 0, "assignedPosition": "top"}], "theirTeam": [],
+        data: json!({"myTeam": [{"cellId": 0, "championId": 266, "championPickIntent": 0, "assignedPosition": "top", "puuid":"account-a", "summonerInfo":{"gameName":"Test","tagLine":"EUW"}}], "theirTeam": [],
             "bans": {"myTeamBans": [1], "theirTeamBans": []}, "actions": [[{"actorCellId": 0, "type": "pick", "completed": true}]]}),
     });
     run(Event::League {
@@ -551,5 +551,14 @@ fn compiled_extension_pairs_and_delivers_a_final_snapshot_to_the_real_receiver()
     assert_eq!(
         result["sources"][0]["snapshot"]["ourTeam"][0]["championId"],
         266
+    );
+    assert_eq!(
+        result["sources"][0]["snapshot"]["ourTeam"][0]["identity"],
+        json!({"puuid":"account-a","gameName":"Test","tagLine":"EUW"})
+    );
+    assert!(
+        result["sources"][0]["snapshot"]["theirTeam"][0]
+            .get("identity")
+            .is_none()
     );
 }

@@ -1,6 +1,7 @@
 //! Downloadable LDS integration; all LDS-specific behavior remains outside the alarm executable.
 
 mod delivery;
+mod player_identity;
 mod revealed;
 
 use alarm_extension_sdk::{Control, Event, HttpRequest, Input, Output};
@@ -65,9 +66,11 @@ fn team(data: &Value, key: &str) -> Vec<Value> {
         let cell = player.get("cellId").and_then(Value::as_u64).unwrap_or(0);
         let locked = data.get("actions").and_then(Value::as_array).into_iter().flatten()
             .filter_map(Value::as_array).flatten().any(|action| action["type"] == "pick" && action["actorCellId"] == cell && action["completed"] == true);
-        json!({"cellId": cell, "championId": player.get("championId").and_then(Value::as_u64).unwrap_or(0),
+        let mut pick = json!({"cellId": cell, "championId": player.get("championId").and_then(Value::as_u64).unwrap_or(0),
             "hoverId": player.get("championPickIntent").and_then(Value::as_u64).unwrap_or(0), "locked": locked,
-            "position": player.get("assignedPosition").and_then(Value::as_str).unwrap_or("")})
+            "position": player.get("assignedPosition").and_then(Value::as_str).unwrap_or("")});
+        if key == "myTeam" { player_identity::attach(&mut pick, player); }
+        pick
     }).collect()
 }
 
@@ -260,7 +263,7 @@ pub fn handle(input: Input) -> Output {
                     .as_ref()
                     .and_then(|identity| identity["puuid"].as_str())
                     .unwrap_or("");
-                if let Some((game_id, ours, theirs)) = revealed::roster(&data, puuid) {
+                if let Some((game_id, mut ours, theirs)) = revealed::roster(&data, puuid) {
                     if (state.game_id != 0 && state.game_id != game_id)
                         || state.session_id.is_empty()
                     {
@@ -270,6 +273,7 @@ pub fn handle(input: Input) -> Output {
                         state.last_selection = None;
                     }
                     state.game_id = game_id;
+                    player_identity::retain_names(&mut ours, &state.last_selection);
                     let mut selected = state
                         .last_selection
                         .clone()

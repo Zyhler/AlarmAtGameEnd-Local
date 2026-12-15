@@ -1,7 +1,7 @@
 {
   "id": "lds",
   "name": "League Draft Saver",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "apiVersion": 1,
   "leagueEndpoints": [
     "/lol-gameflow/v1/gameflow-phase",

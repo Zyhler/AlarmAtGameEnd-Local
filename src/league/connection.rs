@@ -326,6 +326,9 @@ fn extension_data(uri: &str, data: serde_json::Value) -> serde_json::Value {
                 let mut selected = serde_json::Map::new();
                 for key in [
                     "puuid",
+                    "gameName",
+                    "tagLine",
+                    "nameVisibilityType",
                     "summonerId",
                     "summonerInternalName",
                     "championId",
@@ -446,7 +449,7 @@ mod tests {
                     String::from_utf8_lossy(&headers)
                         .starts_with("GET /lol-gameflow/v1/session HTTP/1.1")
                 );
-                let body = serde_json::json!({"phase":"InProgress","gameData":{"gameId":12345,"teamOne":[{"puuid":"own-account","championId":64}],"teamTwo":[{"puuid":"opponent","championId":champion}]},"playerCredentials":{"encryptionKey":"launch-secret"}}).to_string();
+                let body = serde_json::json!({"phase":"InProgress","gameData":{"gameId":12345,"teamOne":[{"puuid":"own-account","championId":64,"gameName":"Teammate","tagLine":"EUW"}],"teamTwo":[{"puuid":"opponent","championId":champion}]},"playerCredentials":{"encryptionKey":"launch-secret"}}).to_string();
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
                 requests.fetch_add(1, Ordering::SeqCst);
             }
@@ -467,6 +470,8 @@ mod tests {
         assert_eq!(initial.len(), 1);
         if let Event::League { data, .. } = &initial[0] {
             assert!(!data.to_string().contains("launch-secret"));
+            assert_eq!(data["gameData"]["teamOne"][0]["gameName"], "Teammate");
+            assert_eq!(data["gameData"]["teamOne"][0]["tagLine"], "EUW");
         } else {
             panic!("expected a roster snapshot");
         }
