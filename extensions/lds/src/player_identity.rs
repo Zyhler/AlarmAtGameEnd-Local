@@ -38,7 +38,7 @@ fn names(row: &Value) -> Option<(&str, &str)> {
     ))
 }
 
-pub(super) fn retain_names(picks: &mut Value, previous: &Option<Value>) {
+pub(super) fn retain_allied_details(picks: &mut Value, previous: &Option<Value>) {
     let Some(previous) = previous
         .as_ref()
         .and_then(|value| value["ourTeam"].as_array())
@@ -49,14 +49,18 @@ pub(super) fn retain_names(picks: &mut Value, previous: &Option<Value>) {
         let Some(puuid) = pick["identity"]["puuid"].as_str() else {
             continue;
         };
-        if names(&pick["identity"]).is_none()
-            && let Some(identity) = previous
-                .iter()
-                .map(|pick| &pick["identity"])
-                .find(|identity| {
-                    identity["puuid"].as_str() == Some(puuid) && names(identity).is_some()
-                })
-        {
+        let mut matches = previous
+            .iter()
+            .filter(|old| old["identity"]["puuid"].as_str() == Some(puuid));
+        let Some(old) = matches.next() else { continue };
+        if matches.next().is_some() {
+            continue;
+        }
+        if let Some(ban) = old.get("banChampionId") {
+            pick["banChampionId"] = ban.clone();
+        }
+        let identity = &old["identity"];
+        if names(&pick["identity"]).is_none() && names(identity).is_some() {
             pick["identity"]["gameName"] = identity["gameName"].clone();
             pick["identity"]["tagLine"] = identity["tagLine"].clone();
         }

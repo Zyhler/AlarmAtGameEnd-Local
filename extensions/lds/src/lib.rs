@@ -61,15 +61,30 @@ fn update_identity(state: &mut State, data: &Value) {
     }
 }
 
-fn team(data: &Value, key: &str) -> Vec<Value> {
+fn team(data: &Value, key: &str, allied_bans: &[u64]) -> Vec<Value> {
     data.get(key).and_then(Value::as_array).into_iter().flatten().map(|player| {
-        let cell = player.get("cellId").and_then(Value::as_u64).unwrap_or(0);
-        let locked = data.get("actions").and_then(Value::as_array).into_iter().flatten()
-            .filter_map(Value::as_array).flatten().any(|action| action["type"] == "pick" && action["actorCellId"] == cell && action["completed"] == true);
-        let mut pick = json!({"cellId": cell, "championId": player.get("championId").and_then(Value::as_u64).unwrap_or(0),
+        let cell = player["cellId"].as_u64();
+        let mut locked = false;
+        let mut ban = None;
+        for action in data["actions"].as_array().into_iter().flatten()
+            .filter_map(Value::as_array).flatten()
+            .filter(|action| action["completed"] == true && cell.is_some() && action["actorCellId"].as_u64() == cell)
+        {
+            match action["type"].as_str() {
+                Some("pick") => locked = true,
+                Some("ban") => ban = action["championId"].as_u64().filter(|id| allied_bans.contains(id)),
+                _ => {}
+            }
+        }
+        let mut pick = json!({"cellId": cell.unwrap_or(0), "championId": player.get("championId").and_then(Value::as_u64).unwrap_or(0),
             "hoverId": player.get("championPickIntent").and_then(Value::as_u64).unwrap_or(0), "locked": locked,
             "position": player.get("assignedPosition").and_then(Value::as_str).unwrap_or("")});
-        if key == "myTeam" { player_identity::attach(&mut pick, player); }
+        if key == "myTeam" {
+            player_identity::attach(&mut pick, player);
+            if let Some(id) = ban {
+                pick["banChampionId"] = json!(id);
+            }
+        }
         pick
     }).collect()
 }
@@ -273,7 +288,7 @@ pub fn handle(input: Input) -> Output {
                         state.last_selection = None;
                     }
                     state.game_id = game_id;
-                    player_identity::retain_names(&mut ours, &state.last_selection);
+                    player_identity::retain_allied_details(&mut ours, &state.last_selection);
                     let mut selected = state
                         .last_selection
                         .clone()
@@ -298,8 +313,9 @@ pub fn handle(input: Input) -> Output {
                     state.session_id =
                         format!("{}-{}-{now}", state.source_id, state.session_counter);
                 }
-                let selected = json!({"ourTeam": team(&data, "myTeam"), "theirTeam": team(&data, "theirTeam"),
-                    "ourBans": selected_bans(&data, "myTeamBans"), "theirBans": selected_bans(&data, "theirTeamBans")});
+                let bans = selected_bans(&data, "myTeamBans");
+                let selected = json!({"ourTeam": team(&data, "myTeam", &bans), "theirTeam": team(&data, "theirTeam", &[]),
+                    "ourBans": bans, "theirBans": selected_bans(&data, "theirTeamBans")});
                 if state.last_selection.as_ref() != Some(&selected) {
                     state.last_selection = Some(selected);
                     queue(&mut state, "live", now);

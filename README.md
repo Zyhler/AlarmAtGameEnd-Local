@@ -12,6 +12,7 @@ Set an alarm, choose whether it should delay while a tracked game is active, and
 - Use desktop notifications, a persistent in-app popup, and bundled or custom alarm sounds.
 - Save settings, pending alarms, and recent logs between launches.
 - Install optional WebAssembly extensions from a file, with enable, disable, and remove controls inside the same window.
+- Share your live League of Legends picks and bans with your League Draft Saver (LDS) team using the [LDS Companion extension](#optional-lds-extension).
 
 In-progress:
 - Manage Discord pairing, owner-created invites, and allowed users from a dedicated Discord page. Polling starts automatically after pairing, temporary pairing codes are hidden once inactive, and new pending invites are surfaced on the Discord page.
@@ -26,8 +27,13 @@ If game detection is unavailable when an alarm is due, the alarm fires instead o
 
 ## Optional LDS extension
 
-The default executable includes a generic extension host. LDS pairing and draft-sharing code is downloaded separately; alarm users do not need to install or configure it. See [the extension guide](docs/extensions.md) for building the package, installing it, and the extension interface.
+Only the player sharing champion select needs to install LDS Companion. Teammates can watch the feed on the LDS website alongside their draft plan.
 
+1. Sign in to LDS and open your team's **Live Draft** page. Choose **Open live feed → Sharing settings → Get LDS Companion** to download `lds.alarm-extension`.
+2. On the PC where you play League, open Alarm at Game End and choose **Extensions → Install extension from file**. Select the downloaded file, review its permissions, and click **Enable**.
+3. Sign in to the League client. In LDS, choose **Share my champion select** under **Sharing settings**. Enter the website address and pairing code shown there into the extension, then click **Pair**.
+
+To build the package from source or update an existing installation, see the [extension guide](docs/extensions.md).
 
 ## Plans
 

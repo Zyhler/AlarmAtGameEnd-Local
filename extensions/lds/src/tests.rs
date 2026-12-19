@@ -35,6 +35,27 @@ fn selection(champion: u64) -> Value {
 }
 
 #[test]
+fn reports_only_completed_allied_bans_for_the_actor() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let mut data = selection(64);
+    data["myTeam"] = json!([{"cellId": 0}, {"cellId": 2}, {"cellId": 3}]);
+    data["theirTeam"] = json!([{"cellId": 5}]);
+    data["actions"][0] = json!([
+        {"actorCellId": 0, "type":"ban", "completed":false, "championId":1},
+        {"actorCellId": 2, "type":"ban", "completed":true, "championId":1},
+        {"actorCellId": 3, "type":"ban", "completed":true, "championId":-1},
+        {"actorCellId": 5, "type":"ban", "completed":true, "championId":2}
+    ]);
+    let output = step(&mut state, 200, league(SELECT, data));
+    let body = &output.requests[0].body;
+    assert_eq!(body["ourTeam"][1]["banChampionId"], 1);
+    assert!(body["ourTeam"][0].get("banChampionId").is_none());
+    assert!(body["ourTeam"][2].get("banChampionId").is_none());
+    assert!(body["theirTeam"][0].get("banChampionId").is_none());
+}
+
+#[test]
 fn hidden_missing_and_oversized_names_do_not_prevent_sharing_visible_picks() {
     for player in [
         json!({"puuid":"ally-account","nameVisibilityType":"HIDDEN","summonerInfo":{"gameName":"Hidden label","tagLine":"EUW"}}),

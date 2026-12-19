@@ -520,7 +520,9 @@ fn compiled_extension_pairs_and_delivers_a_final_snapshot_to_the_real_receiver()
         event_type: "Update".to_owned(),
         generation: 1,
         data: json!({"myTeam": [{"cellId": 0, "championId": 266, "championPickIntent": 0, "assignedPosition": "top", "puuid":"account-a", "summonerInfo":{"gameName":"Test","tagLine":"EUW"}}], "theirTeam": [],
-            "bans": {"myTeamBans": [1], "theirTeamBans": []}, "actions": [[{"actorCellId": 0, "type": "pick", "completed": true}]]}),
+            "bans": {"myTeamBans": [1], "theirTeamBans": []}, "actions": [[
+                {"actorCellId": 0, "type": "ban", "completed": true, "championId": 1},
+                {"actorCellId": 0, "type": "pick", "completed": true}]]}),
     });
     run(Event::League {
         uri: "/lol-gameflow/v1/gameflow-phase".to_owned(),
@@ -544,6 +546,10 @@ fn compiled_extension_pairs_and_delivers_a_final_snapshot_to_the_real_receiver()
         .json()
         .expect("feed JSON");
     assert_eq!(result["sources"][0]["snapshot"]["status"], "completed");
+    assert_eq!(
+        result["sources"][0]["snapshot"]["ourTeam"][0]["banChampionId"],
+        1
+    );
     assert_eq!(
         result["sources"][0]["snapshot"]["theirTeam"][0]["championId"],
         103
