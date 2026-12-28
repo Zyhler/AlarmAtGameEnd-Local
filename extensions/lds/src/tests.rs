@@ -533,21 +533,35 @@ fn changing_team_republishes_current_state_without_a_new_pairing() {
     assert_eq!(moved.requests[0].body["ourTeam"][0]["championId"], 64);
 }
 
+fn acknowledge_update(request: &HttpRequest) -> Event {
+    Event::Http {
+        id: request.id.clone(),
+        status: 200,
+        body: json!({"sequence":request.body["sequence"]}),
+        error: None,
+    }
+}
+
+fn running_game(id: u64) -> Event {
+    league(
+        GAME,
+        json!({"phase":"InProgress","gameData":{
+            "gameId":id, "teamOne":[{"puuid":"account-a","championId":64}],
+            "teamTwo":[{"puuid":"enemy","championId":103}]
+        }}),
+    )
+}
+
 #[test]
-fn reconnect_after_missing_game_start_delivers_a_completed_snapshot() {
+fn restart_after_champion_select_keeps_bans_and_allied_identity_through_reveal() {
     let mut state = paired();
     step(&mut state, 100, league(PHASE, json!("ChampSelect")));
-    let selected = step(&mut state, 200, league(SELECT, selection(64)));
-    step(
-        &mut state,
-        300,
-        Event::Http {
-            id: selected.requests[0].id.clone(),
-            status: 200,
-            body: json!({"sequence": 1}),
-            error: None,
-        },
-    );
+    let mut draft = selection(64);
+    draft["myTeam"] = json!([{"cellId":3,"championId":64,"puuid":"account-a",
+        "summonerInfo":{"gameName":"Test","tagLine":"EUW"}}]);
+    draft["actions"] = json!([[{"actorCellId":3,"type":"ban","completed":true,"championId":1}]]);
+    let selected = step(&mut state, 200, league(SELECT, draft));
+    step(&mut state, 300, acknowledge_update(&selected.requests[0]));
     step(&mut state, 400, Event::Start);
     assert!(
         step(&mut state, 500, league(PHASE, json!("InProgress")))
@@ -562,8 +576,106 @@ fn reconnect_after_missing_game_start_delivers_a_completed_snapshot() {
             json!({"puuid": "account-a", "gameName": "Test", "tagLine": "EUW"}),
         ),
     );
-    assert_eq!(identified.requests[0].body["status"], "completed");
-    assert_eq!(identified.requests[0].body["ourTeam"][0]["championId"], 64);
+    let completed = &identified.requests[0];
+    assert_eq!(completed.body["status"], "completed");
+    assert_eq!(completed.body["ourTeam"][0]["championId"], 64);
+    assert_eq!(completed.body["ourTeam"][0]["banChampionId"], 1);
+    step(&mut state, 700, acknowledge_update(completed));
+    let revealed = step(&mut state, 800, running_game(123));
+    let body = &revealed.requests[0].body;
+    assert_eq!(body["sessionId"], completed.body["sessionId"]);
+    assert_eq!(body["ourTeam"][0]["cellId"], 0);
+    assert_eq!(body["theirTeam"][0]["championId"], 103);
+    assert_eq!(body["ourBans"], json!([1]));
+    assert_eq!(body["theirBans"], json!([2]));
+    assert_eq!(body["ourTeam"][0]["banChampionId"], 1);
+    assert_eq!(
+        body["ourTeam"][0]["identity"],
+        json!({"puuid":"account-a","gameName":"Test","tagLine":"EUW"})
+    );
+    step(&mut state, 900, acknowledge_update(&revealed.requests[0]));
+    let next = step(&mut state, 1000, running_game(456));
+    let fresh = &next.requests[0].body;
+    assert_ne!(fresh["sessionId"], body["sessionId"]);
+    assert_eq!(fresh["ourBans"], json!([]));
+    assert_eq!(fresh["theirBans"], json!([]));
+    assert!(fresh["ourTeam"][0].get("banChampionId").is_none());
+    assert_eq!(
+        fresh["ourTeam"][0]["identity"],
+        json!({"puuid":"account-a"})
+    );
+}
+
+#[test]
+fn restarting_into_a_running_game_does_not_restore_a_cancelled_draft() {
+    let mut state = paired();
+    step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+    let live = step(&mut state, 200, league(SELECT, selection(64)));
+    step(&mut state, 300, acknowledge_update(&live.requests[0]));
+    let cancelled = step(&mut state, 400, league(PHASE, json!("Lobby")));
+    assert_eq!(cancelled.requests[0].body["status"], "cancelled");
+    step(&mut state, 500, acknowledge_update(&cancelled.requests[0]));
+    step(&mut state, 600, Event::Start);
+    step(&mut state, 700, league(PHASE, json!("InProgress")));
+    step(
+        &mut state,
+        800,
+        league(
+            IDENTITY,
+            json!({"puuid":"account-a","gameName":"Test","tagLine":"EUW"}),
+        ),
+    );
+    let revealed = step(&mut state, 900, running_game(456));
+    let body = &revealed.requests[0].body;
+    assert_eq!(body["ourBans"], json!([]));
+    assert_eq!(body["theirBans"], json!([]));
+    assert_ne!(body["sessionId"], live.requests[0].body["sessionId"]);
+}
+
+#[test]
+fn reveal_only_inherits_personal_details_for_a_unique_ally_on_both_rosters() {
+    for (prior, incoming) in [(1, 2), (2, 1), (1, 0)] {
+        let mut state = paired();
+        step(&mut state, 100, league(PHASE, json!("ChampSelect")));
+        let mut draft = selection(64);
+        draft["myTeam"] = json!([{"cellId":0,"puuid":"account-a","championId":64}]);
+        for cell in 1..=prior {
+            draft["myTeam"].as_array_mut().unwrap().push(json!({
+                "cellId":cell,"puuid":"ally","championId":22,"gameName":"Ally","tagLine":"EUW"
+            }));
+        }
+        draft["actions"] =
+            json!([[{"actorCellId":1,"type":"ban","completed":true,"championId":1}]]);
+        let live = step(&mut state, 200, league(SELECT, draft));
+        assert_eq!(live.requests[0].body["ourTeam"][1]["banChampionId"], 1);
+        step(&mut state, 300, league(PHASE, json!("GameStart")));
+        let mut allies = vec![json!({"puuid":"account-a","championId":64})];
+        if incoming == 0 {
+            allies.push(json!({"championId":22}));
+        } else {
+            allies.extend((0..incoming).map(|_| json!({"puuid":"ally","championId":22})));
+        }
+        step(
+            &mut state,
+            400,
+            league(
+                GAME,
+                json!({"phase":"InProgress","gameData":{
+            "gameId":123,"teamOne":allies,"teamTwo":[{"puuid":"enemy","championId":103}]}}),
+            ),
+        );
+        let update = step(&mut state, 500, acknowledge_update(&live.requests[0]));
+        let body = &update.requests[0].body;
+        assert_eq!(body["ourBans"], json!([1]));
+        assert_eq!(body["theirTeam"][0]["championId"], 103);
+        for ally in &body["ourTeam"].as_array().unwrap()[1..] {
+            assert!(
+                ally.get("banChampionId").is_none(),
+                "{prior} previous, {incoming} revealed"
+            );
+            assert!(ally["identity"].get("gameName").is_none());
+        }
+    }
 }
 
 #[test]

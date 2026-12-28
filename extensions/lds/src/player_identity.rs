@@ -38,24 +38,32 @@ fn names(row: &Value) -> Option<(&str, &str)> {
     ))
 }
 
-pub(super) fn retain_allied_details(picks: &mut Value, previous: &Option<Value>) {
-    let Some(previous) = previous
-        .as_ref()
-        .and_then(|value| value["ourTeam"].as_array())
-    else {
+fn unique_ally<'a>(team: &'a [Value], puuid: &str) -> Option<&'a Value> {
+    let mut matches = team
+        .iter()
+        .filter(|pick| pick["identity"]["puuid"].as_str() == Some(puuid));
+    let ally = matches.next()?;
+    matches.next().is_none().then_some(ally)
+}
+
+pub(super) fn retain_allied_details(picks: &mut Value, previous: Option<&Value>) {
+    let Some(previous) = previous.and_then(|value| value["ourTeam"].as_array()) else {
         return;
     };
-    for pick in picks.as_array_mut().into_iter().flatten() {
-        let Some(puuid) = pick["identity"]["puuid"].as_str() else {
+    let Some(team) = picks.as_array_mut() else {
+        return;
+    };
+    for index in 0..team.len() {
+        let Some(puuid) = team[index]["identity"]["puuid"].as_str() else {
             continue;
         };
-        let mut matches = previous
-            .iter()
-            .filter(|old| old["identity"]["puuid"].as_str() == Some(puuid));
-        let Some(old) = matches.next() else { continue };
-        if matches.next().is_some() {
+        if unique_ally(team, puuid).is_none() {
             continue;
         }
+        let Some(old) = unique_ally(previous, puuid) else {
+            continue;
+        };
+        let pick = &mut team[index];
         if let Some(ban) = old.get("banChampionId") {
             pick["banChampionId"] = ban.clone();
         }
