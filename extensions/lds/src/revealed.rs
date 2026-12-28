@@ -1,6 +1,19 @@
 //! Reduce a running match's revealed roster to the existing public draft shape.
 use serde_json::{Value, json};
 
+pub(super) fn selection(mut ours: Value, theirs: Value, previous: Option<&Value>) -> Value {
+    super::player_identity::retain_allied_details(&mut ours, previous);
+    let bans = |key: &str| {
+        previous
+            .and_then(|draft| draft[key].as_array())
+            .map_or(&[][..], Vec::as_slice)
+    };
+    json!({
+        "ourTeam": ours, "theirTeam": theirs,
+        "ourBans": bans("ourBans"), "theirBans": bans("theirBans"),
+    })
+}
+
 fn same_player(left: &Value, right: &Value) -> bool {
     ["puuid", "summonerInternalName"].iter().any(|key| {
         left[*key]

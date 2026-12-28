@@ -39,6 +39,46 @@ struct State {
     delivery: Delivery,
 }
 
+impl State {
+    fn begin_draft(&mut self, now: u64, game_id: Option<u64>) {
+        self.session_counter += 1;
+        self.session_id = match game_id {
+            Some(id) => format!("{}-game-{id}", self.source_id),
+            None => format!("{}-{}-{now}", self.source_id, self.session_counter),
+        };
+        self.delivery.begin_session();
+        self.last_selection = None;
+        self.game_id = 0;
+    }
+
+    fn reveal(&mut self, game_id: u64, ours: Value, theirs: Value, now: u64) {
+        let cancelled = self
+            .delivery
+            .latest()
+            .is_some_and(|draft| draft["status"] == "cancelled");
+        if self.session_id.is_empty() || cancelled || (self.game_id != 0 && self.game_id != game_id)
+        {
+            self.begin_draft(now, Some(game_id));
+        }
+        self.game_id = game_id;
+        let selected = revealed::selection(ours, theirs, self.current_draft());
+        if self.last_selection.as_ref() != Some(&selected) {
+            self.last_selection = Some(selected);
+            queue(self, "completed", now);
+        }
+    }
+
+    fn current_draft(&self) -> Option<&Value> {
+        // After a restart only the last delivery may still describe this champion select.
+        self.last_selection.as_ref().or_else(|| {
+            self.delivery.latest().filter(|snapshot| {
+                snapshot["sessionId"] == self.session_id
+                    && snapshot["identity"]["puuid"] == self.confirmed_puuid
+            })
+        })
+    }
+}
+
 fn update_identity(state: &mut State, data: &Value) {
     let Some(puuid) = data
         .get("puuid")
@@ -114,9 +154,8 @@ fn queue(state: &mut State, status: &str, now: u64) {
         return;
     };
     let mut snapshot = state
-        .last_selection
-        .clone()
-        .or_else(|| state.delivery.latest().cloned())
+        .current_draft()
+        .cloned()
         .unwrap_or_else(|| json!({"ourTeam": [], "theirTeam": [], "ourBans": [], "theirBans": []}));
     snapshot["identity"] = identity;
     snapshot["sessionId"] = json!(state.session_id);
@@ -243,12 +282,7 @@ pub fn handle(input: Input) -> Output {
             } else if uri == PHASE {
                 let phase = data.as_str().unwrap_or("").to_owned();
                 if phase == "ChampSelect" && state.phase != "ChampSelect" {
-                    state.session_counter += 1;
-                    state.session_id =
-                        format!("{}-{}-{now}", state.source_id, state.session_counter);
-                    state.delivery.begin_session();
-                    state.last_selection = None;
-                    state.game_id = 0;
+                    state.begin_draft(now, None);
                 } else if state.phase == "ChampSelect"
                     && !phase.is_empty()
                     && phase != "ChampSelect"
@@ -278,27 +312,8 @@ pub fn handle(input: Input) -> Output {
                     .as_ref()
                     .and_then(|identity| identity["puuid"].as_str())
                     .unwrap_or("");
-                if let Some((game_id, mut ours, theirs)) = revealed::roster(&data, puuid) {
-                    if (state.game_id != 0 && state.game_id != game_id)
-                        || state.session_id.is_empty()
-                    {
-                        state.session_counter += 1;
-                        state.session_id = format!("{}-game-{game_id}", state.source_id);
-                        state.delivery.begin_session();
-                        state.last_selection = None;
-                    }
-                    state.game_id = game_id;
-                    player_identity::retain_allied_details(&mut ours, &state.last_selection);
-                    let mut selected = state
-                        .last_selection
-                        .clone()
-                        .unwrap_or_else(|| json!({"ourBans":[],"theirBans":[]}));
-                    selected["ourTeam"] = ours;
-                    selected["theirTeam"] = theirs;
-                    if state.last_selection.as_ref() != Some(&selected) {
-                        state.last_selection = Some(selected);
-                        queue(&mut state, "completed", now);
-                    }
+                if let Some((game_id, ours, theirs)) = revealed::roster(&data, puuid) {
+                    state.reveal(game_id, ours, theirs, now);
                 }
             } else if uri == SELECT
                 && event_type != "Delete"
@@ -309,9 +324,7 @@ pub fn handle(input: Input) -> Output {
                 )
             {
                 if state.session_id.is_empty() {
-                    state.session_counter += 1;
-                    state.session_id =
-                        format!("{}-{}-{now}", state.source_id, state.session_counter);
+                    state.begin_draft(now, None);
                 }
                 let bans = selected_bans(&data, "myTeamBans");
                 let selected = json!({"ourTeam": team(&data, "myTeam", &bans), "theirTeam": team(&data, "theirTeam", &[]),
